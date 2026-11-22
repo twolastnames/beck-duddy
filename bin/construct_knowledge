@@ -1,5 +1,383 @@
 #!/usr/bin/env python3
+"""Build a card knowledge database from a card collection and a Scryfall dump.
+
+Inputs:
+  1. A sqlite3 database of the cards you own (e.g. collection.db).
+  2. A Scryfall bulk-data JSON file (e.g. oracle-cards.json).
+
+Output: a sqlite3 database with three tables:
+  descriptions - one row per distinct owned card (by name)
+  colors       - one row per color of each described card
+  printings    - one row per owned card row in the collection (arena_id)
+"""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+# Column names (lower case) used to auto-detect the collection schema.
+NAME_COLUMNS = ("name", "card_name", "cardname")
+ARENA_ID_COLUMNS = ("arena_id", "arenaid", "grp_id", "grpid", "mtga_id", "mtgaid")
+
+# Scryfall layouts that are not real, ownable cards.
+SKIPPED_LAYOUTS = {"token", "double_faced_token", "emblem", "art_series"}
+
+SYMBOL_RE = re.compile(r"\{([^}]+)\}")
+
+SCHEMA = """
+CREATE TABLE descriptions (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    cost       TEXT,
+    value      NUMERIC,
+    type       TEXT,
+    text       TEXT,
+    power      TEXT,
+    toughness  TEXT,
+    pic_small  TEXT,
+    pic_medium TEXT,
+    pic_large  TEXT
+);
+CREATE UNIQUE INDEX idx_descriptions_name ON descriptions(name);
+
+CREATE TABLE colors (
+    id      INTEGER PRIMARY KEY,
+    card_id INTEGER NOT NULL REFERENCES descriptions(id),
+    color   TEXT NOT NULL
+);
+CREATE INDEX idx_colors_card_id ON colors(card_id);
+
+CREATE TABLE printings (
+    id       INTEGER PRIMARY KEY,
+    card_id  INTEGER NOT NULL REFERENCES descriptions(id),
+    arena_id INTEGER
+);
+CREATE INDEX idx_printings_card_id ON printings(card_id);
+CREATE INDEX idx_printings_arena_id ON printings(arena_id);
+"""
 
 
+def die(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
+def quote(identifier):
+    """Quote an SQL identifier."""
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+# --------------------------------------------------------------------------
+# Collection database helpers
+# --------------------------------------------------------------------------
+
+def read_schema(conn):
+    """Return {table_name: [column_name, ...]} for the collection database."""
+    schema = {}
+    tables = conn.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    for (table,) in tables:
+        columns = conn.execute(f"PRAGMA table_info({quote(table)})").fetchall()
+        schema[table] = [column[1] for column in columns]
+    return schema
+
+
+def pick_column(columns, requested, candidates):
+    """Pick a column by explicit name or from a list of candidate names."""
+    by_lower = {column.lower(): column for column in columns}
+    if requested:
+        return by_lower.get(requested.lower())
+    for candidate in candidates:
+        if candidate in by_lower:
+            return by_lower[candidate]
+    return None
+
+
+def detect_collection_layout(conn, args):
+    """Work out which table/columns hold the card name and arena id."""
+    schema = read_schema(conn)
+
+    if args.table:
+        tables = [table for table in schema if table.lower() == args.table.lower()]
+    else:
+        tables = list(schema)
+
+    for table in tables:
+        name_col = pick_column(schema[table], args.name_column, NAME_COLUMNS)
+        arena_col = pick_column(schema[table], args.arena_id_column, ARENA_ID_COLUMNS)
+        if name_col and arena_col:
+            return table, name_col, arena_col
+
+    found = "\n".join(
+        f"  {table}: {', '.join(columns)}" for table, columns in schema.items()
+    ) or "  (no tables)"
+    die(
+        "could not find a table with a card name column and an arena id column "
+        "in the collection database.\n"
+        f"Tables found:\n{found}\n"
+        "Use --table, --name-column and --arena-id-column to specify them."
+    )
+
+
+# --------------------------------------------------------------------------
+# Scryfall card helpers
+# --------------------------------------------------------------------------
+
+def card_faces(card):
+    faces = card.get("card_faces")
+    return faces if isinstance(faces, list) else []
+
+
+def joined_field(card, field, separator):
+    """Top-level field, or the faces' values joined when it is missing."""
+    if card.get(field) is not None:
+        return card[field]
+    parts = [face.get(field) for face in card_faces(card)]
+    parts = [part for part in parts if part]
+    return separator.join(parts) if parts else None
+
+
+def first_field(card, field):
+    """Top-level field, or the value from the first face that has it."""
+    if card.get(field) is not None:
+        return card[field]
+    for face in card_faces(card):
+        if face.get(field) is not None:
+            return face[field]
+    return None
+
+
+def card_colors(card):
+    """Colors of the card, falling back to the union of its faces' colors."""
+    if card.get("colors") is not None:
+        return list(card["colors"])
+    colors = []
+    for face in card_faces(card):
+        for color in face.get("colors") or []:
+            if color not in colors:
+                colors.append(color)
+    return colors
+
+
+def symbol_value(symbol):
+    """Mana value contributed by one mana symbol, e.g. '2', 'W', 'W/U', 'X'."""
+    best = 0
+    for part in symbol.upper().split("/"):
+        if part.isdigit():
+            value = int(part)
+        elif part in ("X", "Y", "Z", "P", "∞"):
+            value = 0
+        elif part == "½" or (len(part) == 2 and part.startswith("H")):
+            value = 0.5
+        else:
+            value = 1
+        best = max(best, value)
+    return best
+
+
+def mana_value(card):
+    """Mana value computed as the sum of the individual cost symbols."""
+    cost = card.get("mana_cost")
+    if cost is None:
+        # Double-faced cards: the mana value is that of the front face.
+        faces = card_faces(card)
+        cost = (faces[0].get("mana_cost") if faces else None) or ""
+    total = sum(symbol_value(symbol) for symbol in SYMBOL_RE.findall(cost))
+    if isinstance(total, float) and total.is_integer():
+        total = int(total)
+    return total
+
+
+def lookup_names(card):
+    """Names to try when looking the card up in the collection."""
+    names = [card["name"]]
+    faces = card_faces(card)
+    if faces:
+        front = faces[0].get("name")
+        if front and front not in names:
+            names.append(front)
+    return names
+
+
+# --------------------------------------------------------------------------
+# Main build
+# --------------------------------------------------------------------------
+
+def load_scryfall(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            cards = json.load(handle)
+    except OSError as exc:
+        die(f"cannot read Scryfall file: {exc}")
+    except json.JSONDecodeError as exc:
+        die(f"Scryfall file is not valid JSON: {exc}")
+    if not isinstance(cards, list):
+        die("Scryfall file must contain a JSON array of card objects")
+    return cards
+
+
+def build(collection, cards, output, layout):
+    table, name_col, arena_col = layout
+    owned_query = (
+        f"SELECT {quote(arena_col)} FROM {quote(table)} "
+        f"WHERE {quote(name_col)} = ?"
+    )
+
+    output.executescript(SCHEMA)
+
+    described = set()
+    matched_names = set()
+    stats = {"descriptions": 0, "colors": 0, "printings": 0, "duplicates": 0}
+
+    for card in cards:
+        if not isinstance(card, dict) or not card.get("name"):
+            continue
+        if card.get("layout") in SKIPPED_LAYOUTS:
+            continue
+
+        owned_rows = []
+        matched_name = None
+        for candidate in lookup_names(card):
+            owned_rows = collection.execute(owned_query, (candidate,)).fetchall()
+            if owned_rows:
+                matched_name = candidate
+                break
+        if not owned_rows:
+            continue
+
+        name = card["name"]
+        if name in described:
+            stats["duplicates"] += 1
+            continue
+        described.add(name)
+        matched_names.add(matched_name)
+
+        images = first_field(card, "image_uris") or {}
+        cursor = output.execute(
+            "INSERT INTO descriptions "
+            "(name, cost, value, type, text, power, toughness, "
+            " pic_small, pic_medium, pic_large) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                name,
+                joined_field(card, "mana_cost", " // "),
+                mana_value(card),
+                joined_field(card, "type_line", " // "),
+                joined_field(card, "oracle_text", "\n//\n"),
+                first_field(card, "power"),
+                first_field(card, "toughness"),
+                images.get("small"),
+                images.get("normal"),
+                images.get("large"),
+            ),
+        )
+        card_id = cursor.lastrowid
+        stats["descriptions"] += 1
+
+        for color in card_colors(card):
+            output.execute(
+                "INSERT INTO colors (card_id, color) VALUES (?, ?)",
+                (card_id, color),
+            )
+            stats["colors"] += 1
+
+        for (arena_id,) in owned_rows:
+            output.execute(
+                "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
+                (card_id, arena_id),
+            )
+            stats["printings"] += 1
+
+    output.commit()
+
+    total_names = collection.execute(
+        f"SELECT COUNT(DISTINCT {quote(name_col)}) FROM {quote(table)}"
+    ).fetchone()[0]
+    stats["unmatched"] = total_names - len(matched_names)
+    return stats
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Build a card knowledge sqlite3 database from a card "
+        "collection database and a Scryfall bulk JSON file."
+    )
+    parser.add_argument("collection", help="sqlite3 database of owned cards")
+    parser.add_argument("scryfall", help="Scryfall bulk JSON file (oracle cards)")
+    parser.add_argument(
+        "-o", "--output", default="knowledge.db",
+        help="output sqlite3 database file (default: %(default)s)",
+    )
+    parser.add_argument(
+        "-f", "--force", action="store_true",
+        help="overwrite the output file if it already exists",
+    )
+    parser.add_argument("--table", help="collection table holding the owned cards")
+    parser.add_argument("--name-column", help="collection column with the card name")
+    parser.add_argument("--arena-id-column", help="collection column with the arena id")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    collection_path = Path(args.collection)
+    output_path = Path(args.output)
+    temp_path = Path(str(output_path) + ".tmp")
+
+    if not collection_path.is_file():
+        die(f"collection database not found: {collection_path}")
+    if not Path(args.scryfall).is_file():
+        die(f"Scryfall file not found: {args.scryfall}")
+    if output_path.exists() and not args.force:
+        die(f"output file already exists: {output_path} (use --force to overwrite)")
+
+    try:
+        collection = sqlite3.connect(
+            collection_path.resolve().as_uri() + "?mode=ro", uri=True
+        )
+        layout = detect_collection_layout(collection, args)
+    except sqlite3.Error as exc:
+        die(f"cannot read collection database: {exc}")
+
+    cards = load_scryfall(args.scryfall)
+
+    if temp_path.exists():
+        temp_path.unlink()
+    output = sqlite3.connect(str(temp_path))
+    try:
+        stats = build(collection, cards, output, layout)
+    except BaseException:
+        output.close()
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
+    finally:
+        collection.close()
+    output.close()
+    os.replace(temp_path, output_path)
+
+    table, name_col, arena_col = layout
+    print(f"Collection table: {table} (name: {name_col}, arena id: {arena_col})")
+    print(f"Wrote {output_path}")
+    print(f"  descriptions: {stats['descriptions']}")
+    print(f"  colors:       {stats['colors']}")
+    print(f"  printings:    {stats['printings']}")
+    if stats["duplicates"]:
+        print(f"  skipped {stats['duplicates']} Scryfall entries with duplicate names")
+    if stats["unmatched"] > 0:
+        print(
+            f"warning: {stats['unmatched']} card name(s) in the collection were "
+            "not found in the Scryfall file",
+            file=sys.stderr,
+        )
+
+
+if __name__ == "__main__":
+    main()
