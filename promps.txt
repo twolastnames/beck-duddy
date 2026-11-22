@@ -1,0 +1,4 @@
+Data Creation:
+
+Can you make the file bin/construct_knowledge a script that takes 2 inputs. The inputs are a database of cards I own and the other is a dump from Scryfall of descriptions of all cards by name. I'd suggest you iterate through the skyfall file and do lookups in the sqlite3 database because that is indexed. Some examples of the structure of the collection database and scryfall json file are collection.db and oracle-cards.json respectively. The output is an sqlite database file with 2 tables. 1 table is called descriptions and it is primary keyed to the card's name. Then it describes the card. It should include the fields: name, cost (mana_cost), value (mana value as the sum of cost individuals), type (type_line), text (oracle_text
+

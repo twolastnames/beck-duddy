@@ -22,6 +22,7 @@ from pathlib import Path
 # Column names (lower case) used to auto-detect the collection schema.
 NAME_COLUMNS = ("name", "card_name", "cardname")
 ARENA_ID_COLUMNS = ("arena_id", "arenaid", "grp_id", "grpid", "mtga_id", "mtgaid")
+QUANTITY_COLUMNS = ("quantity", )
 
 # Scryfall layouts that are not real, ownable cards.
 SKIPPED_LAYOUTS = {"token", "double_faced_token", "emblem", "art_series"}
@@ -111,8 +112,9 @@ def detect_collection_layout(conn, args):
     for table in tables:
         name_col = pick_column(schema[table], args.name_column, NAME_COLUMNS)
         arena_col = pick_column(schema[table], args.arena_id_column, ARENA_ID_COLUMNS)
-        if name_col and arena_col:
-            return table, name_col, arena_col
+        quantity_col = pick_column(schema[table], args.quantity_column, QUANTITY_COLUMNS)
+        if name_col and arena_col and quantity_col:
+            return table, name_col, arena_col, quantity_col
 
     found = "\n".join(
         f"  {table}: {', '.join(columns)}" for table, columns in schema.items()
@@ -212,20 +214,18 @@ def lookup_names(card):
 def load_scryfall(path):
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            cards = json.load(handle)
+            for line in handle.readlines():
+                yield json.loads(line)
     except OSError as exc:
         die(f"cannot read Scryfall file: {exc}")
     except json.JSONDecodeError as exc:
         die(f"Scryfall file is not valid JSON: {exc}")
-    if not isinstance(cards, list):
-        die("Scryfall file must contain a JSON array of card objects")
-    return cards
 
 
 def build(collection, cards, output, layout):
-    table, name_col, arena_col = layout
+    table, name_col, arena_col, quantity_col = layout
     owned_query = (
-        f"SELECT {quote(arena_col)} FROM {quote(table)} "
+        f"SELECT {quote(arena_col)}, {quote(quantity_col)} FROM {quote(table)} "
         f"WHERE {quote(name_col)} = ?"
     )
 
@@ -287,12 +287,13 @@ def build(collection, cards, output, layout):
             )
             stats["colors"] += 1
 
-        for (arena_id,) in owned_rows:
-            output.execute(
-                "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
-                (card_id, arena_id),
-            )
-            stats["printings"] += 1
+        for (arena_id, quantity) in owned_rows:
+            for ignored in range(quantity):
+                output.execute(
+                    "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
+                    (card_id, arena_id),
+                )
+            stats["printings"] += quantity
 
     output.commit()
 
@@ -309,7 +310,7 @@ def parse_args():
         "collection database and a Scryfall bulk JSON file."
     )
     parser.add_argument("collection", help="sqlite3 database of owned cards")
-    parser.add_argument("scryfall", help="Scryfall bulk JSON file (oracle cards)")
+    parser.add_argument("scryfall", help="Scryfall bulk JSONL file (oracle cards)")
     parser.add_argument(
         "-o", "--output", default="knowledge.db",
         help="output sqlite3 database file (default: %(default)s)",
@@ -321,6 +322,7 @@ def parse_args():
     parser.add_argument("--table", help="collection table holding the owned cards")
     parser.add_argument("--name-column", help="collection column with the card name")
     parser.add_argument("--arena-id-column", help="collection column with the arena id")
+    parser.add_argument("--quantity-column", help="collection column with the quantity")
     return parser.parse_args()
 
 
@@ -363,7 +365,7 @@ def main():
     output.close()
     os.replace(temp_path, output_path)
 
-    table, name_col, arena_col = layout
+    table, name_col, arena_col, quantity_col = layout
     print(f"Collection table: {table} (name: {name_col}, arena id: {arena_col})")
     print(f"Wrote {output_path}")
     print(f"  descriptions: {stats['descriptions']}")
