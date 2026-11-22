@@ -9,6 +9,9 @@ Output: a sqlite3 database with three tables:
   descriptions - one row per distinct owned card (by name)
   colors       - one row per color of each described card
   printings    - one row per owned card row in the collection (arena_id)
+
+Use --limit to stop after a number of card descriptions, which is handy for
+testing with smaller samples.
 """
 
 import argparse
@@ -222,7 +225,12 @@ def load_scryfall(path):
         die(f"Scryfall file is not valid JSON: {exc}")
 
 
-def build(collection, cards, output, layout):
+def build(collection, cards, output, layout, limit=None):
+    """Fill the output database.
+
+    When ``limit`` is given, stop once that many card descriptions have been
+    written (each with all of its colors and printings).
+    """
     table, name_col, arena_col, quantity_col = layout
     owned_query = (
         f"SELECT {quote(arena_col)}, {quote(quantity_col)} FROM {quote(table)} "
@@ -233,7 +241,13 @@ def build(collection, cards, output, layout):
 
     described = set()
     matched_names = set()
-    stats = {"descriptions": 0, "colors": 0, "printings": 0, "duplicates": 0}
+    stats = {
+        "descriptions": 0,
+        "colors": 0,
+        "printings": 0,
+        "duplicates": 0,
+        "limit_reached": False,
+    }
 
     for card in cards:
         if not isinstance(card, dict) or not card.get("name"):
@@ -295,6 +309,10 @@ def build(collection, cards, output, layout):
                 )
             stats["printings"] += quantity
 
+        if limit is not None and stats["descriptions"] >= limit:
+            stats["limit_reached"] = True
+            break
+
     output.commit()
 
     total_names = collection.execute(
@@ -302,6 +320,17 @@ def build(collection, cards, output, layout):
     ).fetchone()[0]
     stats["unmatched"] = total_names - len(matched_names)
     return stats
+
+
+def positive_int(text):
+    """argparse type for an integer that must be at least 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}")
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1: {text!r}")
+    return value
 
 
 def parse_args():
@@ -318,6 +347,11 @@ def parse_args():
     parser.add_argument(
         "-f", "--force", action="store_true",
         help="overwrite the output file if it already exists",
+    )
+    parser.add_argument(
+        "-l", "--limit", type=positive_int, metavar="N",
+        help="stop after writing N card descriptions (useful for testing "
+        "with smaller samples)",
     )
     parser.add_argument("--table", help="collection table holding the owned cards")
     parser.add_argument("--name-column", help="collection column with the card name")
@@ -354,7 +388,7 @@ def main():
         temp_path.unlink()
     output = sqlite3.connect(str(temp_path))
     try:
-        stats = build(collection, cards, output, layout)
+        stats = build(collection, cards, output, layout, limit=args.limit)
     except BaseException:
         output.close()
         if temp_path.exists():
@@ -373,7 +407,9 @@ def main():
     print(f"  printings:    {stats['printings']}")
     if stats["duplicates"]:
         print(f"  skipped {stats['duplicates']} Scryfall entries with duplicate names")
-    if stats["unmatched"] > 0:
+    if stats["limit_reached"]:
+        print(f"  stopped early: reached the limit of {args.limit} description(s)")
+    elif stats["unmatched"] > 0:
         print(
             f"warning: {stats['unmatched']} card name(s) in the collection were "
             "not found in the Scryfall file",
