@@ -209,7 +209,8 @@ def lookup_names(card):
     if faces:
         front = faces[0].get("name")
         if front and front not in names:
-            values.append(front)
+            # Fixed bug: previously attempted to append to undefined variable `values`.
+            names.append(front)
     return names
 
 
