@@ -9,6 +9,7 @@ Output: a sqlite3 database with three tables:
   descriptions - one row per distinct owned card (by name)
   colors       - one row per color of each described card
   printings    - one row per owned copy of a card (arena_id)
+  relationships- one row per classified action performed by a card
 
 The output database is updated in place when it already exists: missing
 descriptions are added, and printings rows are added only when the table has
@@ -65,8 +66,20 @@ CREATE TABLE IF NOT EXISTS printings (
 );
 CREATE INDEX IF NOT EXISTS idx_printings_card_id ON printings(card_id);
 CREATE INDEX IF NOT EXISTS idx_printings_arena_id ON printings(arena_id);
-"""
 
+-- New table for action classification
+CREATE TABLE IF NOT EXISTS relationships (
+    id       INTEGER PRIMARY KEY,
+    card_id  INTEGER NOT NULL REFERENCES descriptions(id),
+    action   TEXT NOT NULL,
+    object   TEXT NOT NULL,
+    detail   TEXT,
+    UNIQUE(card_id, action, object, detail)
+);
+CREATE INDEX IF NOT EXISTS idx_relationships_card_id ON relationships(card_id);
+CREATE INDEX IF NOT EXISTS idx_relationships_action   ON relationships(action);
+CREATE INDEX IF NOT EXISTS idx_relationships_object   ON relationships(object);
+"""
 
 def die(message):
     print(f"error: {message}", file=sys.stderr)
@@ -324,6 +337,7 @@ def build(collection, cards, output, layout, limit=None):
                 stats["colors"] += 1
 
         for (arena_id, quantity) in owned_rows:
+            # "IS" also matches when the arena id is NULL.
             present = output.execute(
                 "SELECT COUNT(*) FROM printings "
                 "WHERE card_id = ? AND arena_id IS ?",
