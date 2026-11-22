@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""Classify what each card does and store it in the relationships table.
+
+Reads the card descriptions from the knowledge database built by
+bin/construct_knowledge, asks an AI model what every card does in the game,
+validates the JSON it returns and stores the result as rows of
+(card_id, action, object, detail) in the relationships table.
+
+Each distinct card (one row of the descriptions table) is analyzed once, no
+matter how many copies are owned. Cards are sent to the model in batches and
+the database is saved after every batch, so an interrupted run can simply be
+started again.
+
+The allowed actions and objects, the classification rules and the examples
+live in vocabulary.json. Edit that file to correct the vocabulary or the
+rules, then regenerate the affected cards.
+
+Commands:
+  sample   classify a varied sample of unclassified cards and show the result
+  run      classify cards in batches (by default: cards not classified yet)
+  show     show stored classifications for review
+  errors   list cards whose classification failed
+  status   show how many cards are classified, failed and pending
+
+The model is reached through an OpenAI-compatible chat completions endpoint:
+  OPENAI_API_KEY    API key
+  OPENAI_BASE_URL   endpoint base URL (default: https://api.openai.com/v1)
+  CLASSIFY_MODEL    model name (or use --model)
+
+Typical use:
+  bin/classify_cards sample -n 40 --model MODEL
+  bin/classify_cards show
+  bin/classify_cards run --redo       (after correcting vocabulary.json)
+  bin/classify_cards run              (everything not classified yet)
+  bin/classify_cards errors
+  bin/classify_cards run --retry-errors
+"""
+
+import argparse
+import http.client
+import json
+import os
+import random
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_VOCABULARY = Path(__file__).resolve().parent.parent / "vocabulary.json"
+DEFAULT_API_BASE = "https://api.openai.com/v1"
+REQUEST_TIMEOUT = 300
+REQUEST_ATTEMPTS = 3
+
+# Card types used to vary the sample; the first one found in the type line wins.
+CARD_TYPES = (
+    "Creature", "Planeswalker", "Instant", "Sorcery",
+    "Enchantment", "Artifact", "Land", "Battle",
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS relationships (
+    id      INTEGER PRIMARY KEY,
+    card_id INTEGER NOT NULL REFERENCES descriptions(id),
+    action  TEXT NOT NULL,
+    object  TEXT NOT NULL,
+    detail  TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relationships_unique
+    ON relationships(card_id, action, object, detail);
+CREATE INDEX IF NOT EXISTS idx_relationships_action ON relationships(action, object);
+CREATE INDEX IF NOT EXISTS idx_relationships_object ON relationships(object);
+
+CREATE TABLE IF NOT EXISTS classification_status (
+    card_id    INTEGER PRIMARY KEY REFERENCES descriptions(id),
+    status     TEXT NOT NULL,
+    error      TEXT,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    model      TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_classification_status_status
+    ON classification_status(status);
+"""
+
+OUTPUT_FORMAT = (
+    "Reply with one JSON object and nothing else, in exactly this form:\n"
+    '{"cards": [{"card_id": 123, "relationships": '
+    '[{"action": "...", "object": "...", "detail": "..."}]}]}\n'
+    "Include every card_id you were given exactly once. A card that does "
+    "nothing gets an empty relationships list."
+)
+
+SELECT_CARDS = (
+    "SELECT d.id, d.name, d.cost, d.type, d.text, d.power, d.toughness "
+    "FROM descriptions d "
+    "LEFT JOIN classification_status s ON s.card_id = d.id "
+)
+
+SELECTIONS = {
+    "pending": "s.card_id IS NULL",
+    "errors": "s.status = 'error'",
+    "redo": "s.status = 'done'",
+}
+
+
+class ModelError(Exception):
+    """The model could not be reached, so nothing is known about the batch."""
+
+
+def die(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --------------------------------------------------------------------------
+# Vocabulary and prompts
+# --------------------------------------------------------------------------
+
+def load_vocabulary(path):
+    """Load the actions, objects, rules and examples used for classification."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            vocabulary = json.load(handle)
+    except OSError as exc:
+        die(f"cannot read vocabulary file: {exc}")
+    except json.JSONDecodeError as exc:
+        die(f"vocabulary file is not valid JSON: {exc}")
+
+    if not isinstance(vocabulary, dict):
+        die(f"vocabulary file must contain a JSON object: {path}")
+    for key in ("actions", "objects"):
+        if not isinstance(vocabulary.get(key), dict) or not vocabulary[key]:
+            die(f"vocabulary file needs a non-empty '{key}' object: {path}")
+    if not isinstance(vocabulary.get("rules", []), list):
+        die(f"'rules' in the vocabulary file must be a list: {path}")
+    examples = vocabulary.get("examples", [])
+    if not isinstance(examples, list):
+        die(f"'examples' in the vocabulary file must be a list: {path}")
+    for example in examples:
+        if (
+            not isinstance(example, dict)
+            or "text" not in example
+            or "relationships" not in example
+        ):
+            die(f"every example needs 'text' and 'relationships': {path}")
+    return vocabulary
+
+
+def build_system_prompt(vocabulary):
+    lines = [
+        "You are an expert Magic: The Gathering judge. For each card you are "
+        "given, list what the card does in the game as standardized "
+        "(action, object, detail) records for a deck-building database.",
+        "",
+        "Allowed actions:",
+    ]
+    lines += [f"- {name}: {meaning}" for name, meaning in vocabulary["actions"].items()]
+    lines += ["", "Allowed objects:"]
+    lines += [f"- {name}: {meaning}" for name, meaning in vocabulary["objects"].items()]
+    if vocabulary.get("rules"):
+        lines += ["", "Rules:"]
+        lines += [f"- {rule}" for rule in vocabulary["rules"]]
+    if vocabulary.get("examples"):
+        lines += ["", "Examples (rules text -> relationships):"]
+        for example in vocabulary["examples"]:
+            text = json.dumps(example["text"], ensure_ascii=False)
+            records = json.dumps(example["relationships"], ensure_ascii=False)
+            lines.append(f"- {text} -> {records}")
+    lines += ["", OUTPUT_FORMAT]
+    return "\n".join(lines)
+
+
+def build_user_prompt(batch):
+    cards = []
+    for card in batch:
+        entry = {"card_id": card["id"]}
+        for field in ("name", "cost", "type", "text", "power", "toughness"):
+            if card[field] not in (None, ""):
+                entry[field] = card[field]
+        cards.append(entry)
+    return "Classify these cards:\n" + json.dumps(cards, ensure_ascii=False, indent=1)
+
+
+# --------------------------------------------------------------------------
+# Model access
+# --------------------------------------------------------------------------
+
+def model_config(args):
+    if not args.model:
+        die("no model given: use --model or set CLASSIFY_MODEL")
+    base = (os.environ.get("OPENAI_BASE_URL") or DEFAULT_API_BASE).rstrip("/")
+    key = os.environ.get("OPENAI_API_KEY")
+    if not key and base == DEFAULT_API_BASE:
+        die("OPENAI_API_KEY is not set")
+    return {"url": base + "/chat/completions", "key": key, "model": args.model}
+
+
+def call_model(config, system, user):
+    """Send one batch to the model and return the text of its reply."""
+    payload = {
+        "model": config["model"],
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    headers = {"Content-Type": "application/json", "User-Agent": "classify_cards"}
+    if config["key"]:
+        headers["Authorization"] = f"Bearer {config['key']}"
+    request = urllib.request.Request(
+        config["url"], data=json.dumps(payload).encode("utf-8"), headers=headers
+    )
+
+    for attempt in range(1, REQUEST_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            return body["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+            problem = f"HTTP {exc.code} from {config['url']}: {detail}"
+            retry = exc.code == 429 or exc.code >= 500
+        except (OSError, http.client.HTTPException) as exc:
+            problem = f"cannot reach {config['url']}: {exc}"
+            retry = True
+        except (ValueError, LookupError, TypeError) as exc:
+            raise ModelError(f"unexpected response from {config['url']}: {exc!r}")
+        if not retry or attempt == REQUEST_ATTEMPTS:
+            raise ModelError(problem)
+        time.sleep(5 * attempt)
+
+
+# --------------------------------------------------------------------------
+# Validation of the model's reply
+# --------------------------------------------------------------------------
+
+def parse_reply(reply):
+    """Extract the JSON object from the text the model returned."""
+    if not isinstance(reply, str):
+        raise ValueError("the model returned no text")
+    start, end = reply.find("{"), reply.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("no JSON object in the reply")
+    return json.loads(reply[start:end + 1])
+
+
+def normalize(value):
+    """Collapse whitespace; None becomes an empty string."""
+    return " ".join(str(value).split()) if value is not None else ""
+
+
+def validate_relationships(relationships, vocabulary):
+    """Check one card's records and return them as (action, object, detail)."""
+    if not isinstance(relationships, list):
+        raise ValueError('"relationships" is not a list')
+    rows = []
+    for item in relationships:
+        if not isinstance(item, dict):
+            raise ValueError(f"relationship is not an object: {item!r}")
+        action = normalize(item.get("action")).lower()
+        obj = normalize(item.get("object")).lower()
+        detail = normalize(item.get("detail"))
+        record = f"{action} / {obj} / {detail}"
+        if action not in vocabulary["actions"]:
+            raise ValueError(f"unknown action {action!r} in: {record}")
+        if obj not in vocabulary["objects"]:
+            raise ValueError(f"unknown object {obj!r} in: {record}")
+        row = (action, obj, detail)
+        if row not in rows:
+            rows.append(row)
+    return rows
+
+
+def validate_reply(data, batch_ids, vocabulary):
+    """Validate a whole reply against the batch that was sent.
+
+    Returns ({card_id: rows}, {card_id: error message}, [warnings]). Every
+    card of the batch ends up in exactly one of the two dictionaries, and
+    results for cards that were not in the batch are ignored.
+    """
+    entries = data.get("cards") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError('the reply has no "cards" list')
+
+    wanted = set(batch_ids)
+    rows, errors, warnings = {}, {}, []
+    for entry in entries:
+        try:
+            card_id = int(entry["card_id"])
+        except (TypeError, KeyError, ValueError):
+            card_id = None
+        if card_id not in wanted:
+            warnings.append("ignored a result for a card that was not in the batch")
+            continue
+        if card_id in rows or card_id in errors:
+            rows.pop(card_id, None)
+            errors[card_id] = "the model returned this card more than once"
+            continue
+        try:
+            rows[card_id] = validate_relationships(
+                entry.get("relationships"), vocabulary
+            )
+        except ValueError as exc:
+            errors[card_id] = str(exc)
+
+    for card_id in batch_ids:
+        if card_id not in rows and card_id not in errors:
+            errors[card_id] = "the model returned no result for this card"
+    return rows, errors, warnings
+
+
+# --------------------------------------------------------------------------
+# Database helpers
+# --------------------------------------------------------------------------
+
+def open_database(path):
+    db = sqlite3.connect(str(path))
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    has_cards = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'descriptions'"
+    ).fetchone()
+    if not has_cards:
+        db.close()
+        die(f"no descriptions table in {path}; run bin/construct_knowledge first")
+    db.executescript(SCHEMA)
+    return db
+
+
+def select_cards(db, selection):
+    return db.execute(
+        SELECT_CARDS + f"WHERE {SELECTIONS[selection]} ORDER BY d.id"
+    ).fetchall()
+
+
+def select_named_cards(db, names):
+    cards = {}
+    for name in names:
+        found = db.execute(
+            SELECT_CARDS + "WHERE d.name = ? COLLATE NOCASE", (name,)
+        ).fetchall()
+        if not found:
+            die(f"card not found in the descriptions table: {name}")
+        for card in found:
+            cards[card["id"]] = card
+    return list(cards.values())
+
+
+def pick_sample(cards, size):
+    """Pick cards in turn from each card type so the sample is varied."""
+    groups = {}
+    for card in cards:
+        type_line = card["type"] or ""
+        key = next((kind for kind in CARD_TYPES if kind in type_line), "Other")
+        groups.setdefault(key, []).append(card)
+    for members in groups.values():
+        random.shuffle(members)
+
+    sample = []
+    while len(sample) < size and any(groups.values()):
+        for members in groups.values():
+            if members and len(sample) < size:
+                sample.append(members.pop())
+    return sample
+
+
+def set_status(db, card_id, status, error, model):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    cursor = db.execute(
+        "UPDATE classification_status "
+        "SET status = ?, error = ?, attempts = attempts + 1, model = ?, "
+        "    updated_at = ? "
+        "WHERE card_id = ?",
+        (status, error, model, now, card_id),
+    )
+    if cursor.rowcount == 0:
+        db.execute(
+            "INSERT INTO classification_status "
+            "(card_id, status, error, attempts, model, updated_at) "
+            "VALUES (?, ?, ?, 1, ?, ?)",
+            (card_id, status, error, model, now),
+        )
+
+
+def store_classification(db, card_id, rows, model):
+    """Replace the card's relationships with the newly classified rows."""
+    db.execute("DELETE FROM relationships WHERE card_id = ?", (card_id,))
+    db.executemany(
+        "INSERT OR IGNORE INTO relationships (card_id, action, object, detail) "
+        "VALUES (?, ?, ?, ?)",
+        [(card_id, *row) for row in rows],
+    )
+    set_status(db, card_id, "done", None, model)
+
+
+# --------------------------------------------------------------------------
+# Classification
+# --------------------------------------------------------------------------
+
+def classify(db, cards, vocabulary, config, batch_size):
+    """Classify the cards batch by batch, saving after every batch.
+
+    Returns (number classified, number failed). A reply that cannot be used
+    is recorded as an error for the cards concerned and the run continues.
+    ModelError is raised when the model cannot be reached at all; batches
+    finished before that stay saved and the rest remain to be done.
+    """
+    system = build_system_prompt(vocabulary)
+    batches = [cards[i:i + batch_size] for i in range(0, len(cards), batch_size)]
+    classified = failed = 0
+
+    for number, batch in enumerate(batches, 1):
+        ids = [card["id"] for card in batch]
+        reply = call_model(config, system, build_user_prompt(batch))
+        try:
+            rows, errors, warnings = validate_reply(
+                parse_reply(reply), ids, vocabulary
+            )
+        except ValueError as exc:
+            rows, warnings = {}, []
+            errors = {card_id: f"invalid reply: {exc}" for card_id in ids}
+
+        for card_id, card_rows in rows.items():
+            store_classification(db, card_id, card_rows, config["model"])
+        for card_id, error in errors.items():
+            set_status(db, card_id, "error", error, config["model"])
+        db.commit()
+
+        classified += len(rows)
+        failed += len(errors)
+        print(
+            f"batch {number}/{len(batches)}: "
+            f"{len(rows)} classified, {len(errors)} failed"
+        )
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+
+    return classified, failed
+
+
+def print_summary(classified, failed):
+    print(f"Classified {classified} card(s), {failed} failed.")
+    if failed:
+        print("Review the failures with:  classify_cards errors")
+        print("Retry them with:           classify_cards run --retry-errors")
+
+
+def print_cards(db, card_ids):
+    """Print each card with its rules text and its stored classification."""
+    for card_id in card_ids:
+        card = db.execute(
+            "SELECT d.name, d.cost, d.type, d.text, s.status, s.error "
+            "FROM descriptions d "
+            "LEFT JOIN classification_status s ON s.card_id = d.id "
+            "WHERE d.id = ?",
+            (card_id,),
+        ).fetchone()
+        heading = (card["name"], card["cost"], card["type"])
+        print(" | ".join(part for part in heading if part))
+        for line in (card["text"] or "").splitlines():
+            print(f"    {line}")
+
+        rows = db.execute(
+            "SELECT action, object, detail FROM relationships "
+            "WHERE card_id = ? ORDER BY id",
+            (card_id,),
+        ).fetchall()
+        if card["status"] is None:
+            print("  (not classified yet)")
+        elif card["status"] == "error":
+            print(f"  ERROR: {card['error']}")
+        elif not rows:
+            print("  -> (no actions)")
+        for row in rows:
+            print(f"  -> {row['action']} | {row['object']} | {row['detail']}")
+        print()
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def command_sample(db, args):
+    vocabulary = load_vocabulary(args.vocabulary)
+    config = model_config(args)
+    cards = pick_sample(select_cards(db, "pending"), args.size)
+    if not cards:
+        print("No unclassified cards left to sample.")
+        return
+    classified, failed = classify(db, cards, vocabulary, config, args.batch_size)
+    print()
+    print_cards(db, [card["id"] for card in cards])
+    print_summary(classified, failed)
+
+
+def command_run(db, args):
+    vocabulary = load_vocabulary(args.vocabulary)
+    config = model_config(args)
+    if args.card:
+        cards = select_named_cards(db, args.card)
+    elif args.retry_errors:
+        cards = select_cards(db, "errors")
+    elif args.redo:
+        cards = select_cards(db, "redo")
+    else:
+        cards = select_cards(db, "pending")
+    if args.limit:
+        cards = cards[:args.limit]
+    if not cards:
+        print("Nothing to classify.")
+        return
+    classified, failed = classify(db, cards, vocabulary, config, args.batch_size)
+    print_summary(classified, failed)
+
+
+def command_show(db, args):
+    query = (
+        "SELECT DISTINCT d.id, d.name FROM descriptions d "
+        "JOIN classification_status s ON s.card_id = d.id "
+        "LEFT JOIN relationships r ON r.card_id = d.id "
+        "WHERE 1 = 1"
+    )
+    params = []
+    if args.card:
+        marks = ", ".join("?" * len(args.card))
+        query += f" AND d.name COLLATE NOCASE IN ({marks})"
+        params += args.card
+    if args.action:
+        query += " AND r.action = ?"
+        params.append(args.action.lower())
+    if args.object:
+        query += " AND r.object = ?"
+        params.append(args.object.lower())
+    query += " ORDER BY d.name"
+
+    card_ids = [row["id"] for row in db.execute(query, params).fetchall()]
+    print_cards(db, card_ids)
+    print(f"{len(card_ids)} card(s)")
+
+
+def command_errors(db, args):
+    rows = db.execute(
+        "SELECT d.name, s.error, s.attempts, s.updated_at "
+        "FROM classification_status s "
+        "JOIN descriptions d ON d.id = s.card_id "
+        "WHERE s.status = 'error' ORDER BY d.name"
+    ).fetchall()
+    if not rows:
+        print("No classification errors recorded.")
+        return
+    for row in rows:
+        print(f"{row['name']} (attempts: {row['attempts']}, last: {row['updated_at']})")
+        print(f"    {row['error']}")
+    print()
+    print(f"{len(rows)} card(s) failed. Retry with: classify_cards run --retry-errors")
+
+
+def command_status(db, args):
+    def count(query):
+        return db.execute(query).fetchone()[0]
+
+    total = count("SELECT COUNT(*) FROM descriptions")
+    done = count("SELECT COUNT(*) FROM classification_status WHERE status = 'done'")
+    failed = count("SELECT COUNT(*) FROM classification_status WHERE status = 'error'")
+    records = count("SELECT COUNT(*) FROM relationships")
+    print(f"cards:          {total}")
+    print(f"  classified:   {done}")
+    print(f"  failed:       {failed}")
+    print(f"  pending:      {total - done - failed}")
+    print(f"relationships:  {records}")
+
+
+COMMANDS = {
+    "sample": command_sample,
+    "run": command_run,
+    "show": command_show,
+    "errors": command_errors,
+    "status": command_status,
+}
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+def positive_int(text):
+    """argparse type for an integer that must be at least 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}")
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1: {text!r}")
+    return value
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Classify what each card does into the relationships table "
+        "of the card knowledge database."
+    )
+    parser.add_argument(
+        "-d", "--database", default="knowledge.db",
+        help="knowledge sqlite3 database built by construct_knowledge "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
+        "--vocabulary", default=str(DEFAULT_VOCABULARY),
+        help="JSON file with the actions, objects, rules and examples "
+        "(default: %(default)s)",
+    )
+    commands = parser.add_subparsers(dest="command", metavar="command", required=True)
+
+    model = argparse.ArgumentParser(add_help=False)
+    model.add_argument(
+        "-m", "--model", default=os.environ.get("CLASSIFY_MODEL"),
+        help="model name (default: the CLASSIFY_MODEL environment variable)",
+    )
+    model.add_argument(
+        "-b", "--batch-size", type=positive_int, default=20, metavar="N",
+        help="cards sent to the model per request (default: %(default)s)",
+    )
+
+    sample = commands.add_parser(
+        "sample", parents=[model],
+        help="classify a varied sample of unclassified cards and show the result",
+    )
+    sample.add_argument(
+        "-n", "--size", type=positive_int, default=40, metavar="N",
+        help="number of cards in the sample (default: %(default)s)",
+    )
+
+    run = commands.add_parser(
+        "run", parents=[model],
+        help="classify cards in batches (default: cards not classified yet)",
+    )
+    which = run.add_mutually_exclusive_group()
+    which.add_argument(
+        "--retry-errors", action="store_true",
+        help="classify the cards whose last attempt failed",
+    )
+    which.add_argument(
+        "--redo", action="store_true",
+        help="regenerate the cards that are already classified",
+    )
+    which.add_argument(
+        "--card", action="append", metavar="NAME",
+        help="classify or regenerate this card (can be repeated)",
+    )
+    run.add_argument(
+        "-l", "--limit", type=positive_int, metavar="N",
+        help="stop after N cards",
+    )
+
+    show = commands.add_parser("show", help="show stored classifications for review")
+    show.add_argument(
+        "--card", action="append", metavar="NAME",
+        help="only this card (can be repeated)",
+    )
+    show.add_argument("--action", help="only cards with this action")
+    show.add_argument("--object", help="only cards with this object")
+
+    commands.add_parser("errors", help="list cards whose classification failed")
+    commands.add_parser("status", help="show classification progress")
+    return parser.parse_args()
+
+
+def main():
+    # Card names can contain characters the console cannot display.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+    args = parse_args()
+
+    db_path = Path(args.database)
+    if not db_path.is_file():
+        die(
+            f"knowledge database not found: {db_path} "
+            "(build it with bin/construct_knowledge first)"
+        )
+    try:
+        db = open_database(db_path)
+    except sqlite3.Error as exc:
+        die(f"cannot open knowledge database {db_path}: {exc}")
+
+    try:
+        COMMANDS[args.command](db, args)
+    except ModelError as exc:
+        die(
+            f"stopped: {exc}\n"
+            "Batches finished before this are saved; run the command again "
+            "to continue."
+        )
+    except sqlite3.Error as exc:
+        die(f"database error in {db_path}: {exc}")
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()

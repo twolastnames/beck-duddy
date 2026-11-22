@@ -1,0 +1,178 @@
+{
+  "actions": {
+    "add": "Put counters on a permanent or player, or add mana to a mana pool.",
+    "remove": "Remove counters from a permanent or player.",
+    "proliferate": "Proliferate: add another of each kind of counter already there.",
+    "create": "Create tokens.",
+    "draw": "Draw cards from a library.",
+    "discard": "Discard cards from a hand.",
+    "search": "Search a library for cards.",
+    "look": "Look at or reveal hidden cards without moving them.",
+    "scry": "Scry.",
+    "surveil": "Surveil.",
+    "mill": "Put cards from the top of a library into a graveyard.",
+    "shuffle": "Shuffle a library, or shuffle cards into a library.",
+    "return": "Move a permanent or card back to a hand, the battlefield or a library, from the battlefield, a graveyard or exile.",
+    "put": "Put a card onto the battlefield or into another zone when no more specific action fits.",
+    "cast": "Let a spell be cast in an unusual way: from a graveyard or exile, without paying its mana cost, or at instant speed.",
+    "play": "Let lands be played in an unusual way: extra land drops, or from a graveyard, library or exile.",
+    "counter": "Counter a spell or ability on the stack.",
+    "copy": "Copy a spell, ability or permanent.",
+    "destroy": "Destroy a permanent.",
+    "exile": "Exile a permanent, spell or card.",
+    "sacrifice": "Sacrifice a permanent, or make a player sacrifice one.",
+    "deal": "Deal damage.",
+    "prevent": "Prevent damage.",
+    "fight": "Make creatures fight.",
+    "gain": "Gain life.",
+    "lose": "Lose life, or lose the game.",
+    "pay": "Pay life as a cost.",
+    "win": "Win the game.",
+    "tap": "Tap a permanent (not the card tapping itself to pay for its own ability).",
+    "untap": "Untap a permanent.",
+    "boost": "Raise power and/or toughness.",
+    "weaken": "Lower power and/or toughness.",
+    "grant": "Give a keyword or ability to something else, or to the card itself only temporarily or conditionally.",
+    "have": "A keyword ability the card itself always has, such as flying, trample, flash or ward.",
+    "control": "Gain control of a permanent or spell.",
+    "attach": "Attach an Aura or Equipment to something (enchant, equip, reattach).",
+    "transform": "Transform or flip a double-faced permanent.",
+    "change": "Change what something is: its card types, subtypes, colors or base power and toughness.",
+    "restrict": "Stop something from happening: can't attack, can't block, can't be blocked, can't be countered, can't cast spells, can't gain life.",
+    "reduce": "Make spells or abilities cost less.",
+    "increase": "Make spells or abilities cost more."
+  },
+  "objects": {
+    "card": "A card in a hand, library, graveyard or exile (not on the battlefield or the stack).",
+    "spell": "A spell on the stack, or a spell being cast.",
+    "ability": "An activated or triggered ability on the stack.",
+    "permanent": "A permanent on the battlefield, when no single permanent type applies.",
+    "creature": "A creature on the battlefield.",
+    "artifact": "An artifact on the battlefield.",
+    "enchantment": "An enchantment on the battlefield.",
+    "land": "A land on the battlefield, or a land being played.",
+    "planeswalker": "A planeswalker on the battlefield.",
+    "battle": "A battle on the battlefield.",
+    "token": "A token being created.",
+    "counter": "Counters on permanents or players: +1/+1, -1/-1, loyalty, charge, poison and so on.",
+    "mana": "Mana added to a mana pool.",
+    "life": "A player's life total.",
+    "damage": "Damage dealt or prevented.",
+    "player": "A player, when no more specific object (life, card, hand) is the thing affected.",
+    "library": "A library as a whole (shuffle, scry, surveil).",
+    "graveyard": "A graveyard as a whole (exile a graveyard).",
+    "hand": "A hand as a whole (reveal a hand, maximum hand size).",
+    "keyword": "A keyword ability named in the detail (used with the action 'have').",
+    "cost": "The cost of spells or abilities (used with 'reduce' and 'increase').",
+    "game": "The game itself (used with 'win' and 'lose')."
+  },
+  "rules": [
+    "Classify what the card actually does under the rules of Magic, not the words it happens to contain. Countering a spell (counter / spell) is not removing a counter (remove / counter). Adding a +1/+1 counter (add / counter) is not adding mana (add / mana). Destroying is not exiling. Returning to hand is not putting into a graveyard. Drawing is not searching.",
+    "Record every distinct effect once: spell effects, activated abilities, triggered abilities, static abilities, and additional or alternative costs that have a real game effect (sacrificing, discarding, paying life). Modal cards get one record per mode. For split and double-faced cards, classify every face.",
+    "Never invent an effect the rules text does not support. A card with no abilities gets an empty list.",
+    "Ignore reminder text in parentheses, but do classify the keyword or ability it explains. The mana ability of a basic land type counts even when it only appears as reminder text.",
+    "Each keyword ability the card itself has is one record: have / keyword / <keyword>, for example 'flying' or 'ward {2}'. Keyword actions are recorded by what they do when an allowed action fits: investigate is create / token / 'Clue artifact', flashback is cast / spell / 'self from graveyard'.",
+    "Use only the allowed actions and objects, and always the same one for the same effect. If the card does something none of them can express, do not force a fit: use a new single lower-case word, which will be flagged for human review.",
+    "The object is the kind of thing affected; restrictions on it go in the detail: destroy / creature / 'target nonblack creature', never an object like 'nonblack creature'. Use the most specific allowed object, and 'permanent' when several permanent types qualify.",
+    "A search includes revealing the card found and the shuffle afterwards: do not record those separately. Add the destination to the detail when it is not the hand: 'land in library to battlefield'.",
+    "Keep the detail short: a few words, no sentences, no trailing period. Write numbers as digits (2, not two) and leave out a quantity of one, except for mana, which is always written as amount and color: '1 green', '2 any color', '1 colorless'.",
+    "Detail wording: 'any' means no restriction on kind ('any spell', 'any counter'); use 'target', 'each' and 'all' for scope; 'you control' and 'opponent controls' for control; 'self' for the card itself; 'until end of turn' for duration.",
+    "Always name zones in the detail with the words library, graveyard, hand, exile and battlefield, using 'from' and 'to': 'from library', 'to owner's hand', 'creature from graveyard to battlefield'.",
+    "Put a trigger, condition or cost marker last in the detail, after a semicolon: '+1/+1 on self; when you gain life', 'any spell; unless controller pays 3', 'you control; as cost'."
+  ],
+  "examples": [
+    {
+      "text": "Counter target spell. Draw a card.",
+      "relationships": [
+        {"action": "counter", "object": "spell", "detail": "any spell"},
+        {"action": "draw", "object": "card", "detail": "from library"}
+      ]
+    },
+    {
+      "text": "Counter target spell unless its controller pays {3}.",
+      "relationships": [
+        {"action": "counter", "object": "spell", "detail": "any spell; unless controller pays 3"}
+      ]
+    },
+    {
+      "text": "Put a +1/+1 counter on target creature.",
+      "relationships": [
+        {"action": "add", "object": "counter", "detail": "+1/+1"}
+      ]
+    },
+    {
+      "text": "Remove a counter from target permanent.",
+      "relationships": [
+        {"action": "remove", "object": "counter", "detail": "any counter"}
+      ]
+    },
+    {
+      "text": "Destroy target creature.",
+      "relationships": [
+        {"action": "destroy", "object": "creature", "detail": "target creature"}
+      ]
+    },
+    {
+      "text": "Exile target nonland permanent an opponent controls.",
+      "relationships": [
+        {"action": "exile", "object": "permanent", "detail": "target nonland opponent controls"}
+      ]
+    },
+    {
+      "text": "Create a 1/1 white Soldier creature token.",
+      "relationships": [
+        {"action": "create", "object": "token", "detail": "1/1 white Soldier creature"}
+      ]
+    },
+    {
+      "text": "Add {G}{G}.",
+      "relationships": [
+        {"action": "add", "object": "mana", "detail": "2 green"}
+      ]
+    },
+    {
+      "text": "({T}: Add {G}.)",
+      "relationships": [
+        {"action": "add", "object": "mana", "detail": "1 green"}
+      ]
+    },
+    {
+      "text": "Return target creature to its owner's hand.",
+      "relationships": [
+        {"action": "return", "object": "creature", "detail": "to owner's hand"}
+      ]
+    },
+    {
+      "text": "You gain 3 life.",
+      "relationships": [
+        {"action": "gain", "object": "life", "detail": "3"}
+      ]
+    },
+    {
+      "text": "Search your library for a land card.",
+      "relationships": [
+        {"action": "search", "object": "card", "detail": "land in library"}
+      ]
+    },
+    {
+      "text": "Flying\nWhen this creature enters, target opponent discards a card.",
+      "relationships": [
+        {"action": "have", "object": "keyword", "detail": "flying"},
+        {"action": "discard", "object": "card", "detail": "target opponent; when this enters"}
+      ]
+    },
+    {
+      "text": "As an additional cost to cast this spell, sacrifice a creature.\nDraw two cards.",
+      "relationships": [
+        {"action": "sacrifice", "object": "creature", "detail": "you control; as cost"},
+        {"action": "draw", "object": "card", "detail": "2 from library"}
+      ]
+    },
+    {
+      "text": "Creatures you control get +1/+1.",
+      "relationships": [
+        {"action": "boost", "object": "creature", "detail": "+1/+1 to all you control"}
+      ]
+    }
+  ]
+}
