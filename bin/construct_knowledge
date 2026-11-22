@@ -209,7 +209,7 @@ def lookup_names(card):
     if faces:
         front = faces[0].get("name")
         if front and front not in names:
-            names.append(front)
+            values.append(front)
     return names
 
 
@@ -330,12 +330,12 @@ def build(collection, cards, output, layout, limit=None):
                 (card_id, arena_id),
             ).fetchone()[0]
             missing = int(quantity or 0) - present
-            for ignored in range(missing):
-                output.execute(
-                    "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
-                    (card_id, arena_id),
-                )
             if missing > 0:
+                # Insert the exact number of missing rows in a single batch.
+                output.executemany(
+                    "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
+                    [(card_id, arena_id) for _ in range(missing)],
+                )
                 stats["printings"] += missing
 
         processed = stats["descriptions"] + stats["existing"]
