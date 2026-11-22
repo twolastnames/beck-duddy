@@ -8,15 +8,18 @@ Inputs:
 Output: a sqlite3 database with three tables:
   descriptions - one row per distinct owned card (by name)
   colors       - one row per color of each described card
-  printings    - one row per owned card row in the collection (arena_id)
+  printings    - one row per owned copy of a card (arena_id)
 
-Use --limit to stop after a number of card descriptions, which is handy for
+The output database is updated in place when it already exists: missing
+descriptions are added, and printings rows are added only when the table has
+fewer rows than the number of copies owned. Rows are never deleted.
+
+Use --limit to stop after a number of owned cards, which is handy for
 testing with smaller samples.
 """
 
 import argparse
 import json
-import os
 import re
 import sqlite3
 import sys
@@ -33,7 +36,7 @@ SKIPPED_LAYOUTS = {"token", "double_faced_token", "emblem", "art_series"}
 SYMBOL_RE = re.compile(r"\{([^}]+)\}")
 
 SCHEMA = """
-CREATE TABLE descriptions (
+CREATE TABLE IF NOT EXISTS descriptions (
     id         INTEGER PRIMARY KEY,
     name       TEXT NOT NULL,
     cost       TEXT,
@@ -46,22 +49,22 @@ CREATE TABLE descriptions (
     pic_medium TEXT,
     pic_large  TEXT
 );
-CREATE UNIQUE INDEX idx_descriptions_name ON descriptions(name);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_descriptions_name ON descriptions(name);
 
-CREATE TABLE colors (
+CREATE TABLE IF NOT EXISTS colors (
     id      INTEGER PRIMARY KEY,
     card_id INTEGER NOT NULL REFERENCES descriptions(id),
     color   TEXT NOT NULL
 );
-CREATE INDEX idx_colors_card_id ON colors(card_id);
+CREATE INDEX IF NOT EXISTS idx_colors_card_id ON colors(card_id);
 
-CREATE TABLE printings (
+CREATE TABLE IF NOT EXISTS printings (
     id       INTEGER PRIMARY KEY,
     card_id  INTEGER NOT NULL REFERENCES descriptions(id),
     arena_id INTEGER
 );
-CREATE INDEX idx_printings_card_id ON printings(card_id);
-CREATE INDEX idx_printings_arena_id ON printings(arena_id);
+CREATE INDEX IF NOT EXISTS idx_printings_card_id ON printings(card_id);
+CREATE INDEX IF NOT EXISTS idx_printings_arena_id ON printings(arena_id);
 """
 
 
@@ -226,15 +229,24 @@ def load_scryfall(path):
 
 
 def build(collection, cards, output, layout, limit=None):
-    """Fill the output database.
+    """Create or update the output database.
 
-    When ``limit`` is given, stop once that many card descriptions have been
-    written (each with all of its colors and printings).
+    Descriptions (and their colors) are added only for cards that are not in
+    the output database yet. Printings are added only when the output has
+    fewer rows for a card/arena id than the quantity owned. Nothing is ever
+    deleted.
+
+    When ``limit`` is given, stop once that many owned cards have been
+    processed (whether they were new or already described).
     """
     table, name_col, arena_col, quantity_col = layout
+    # Sum the quantities per arena id so that several collection rows for the
+    # same printing are counted together.
     owned_query = (
-        f"SELECT {quote(arena_col)}, {quote(quantity_col)} FROM {quote(table)} "
-        f"WHERE {quote(name_col)} = ?"
+        f"SELECT {quote(arena_col)}, SUM({quote(quantity_col)}) "
+        f"FROM {quote(table)} "
+        f"WHERE {quote(name_col)} = ? "
+        f"GROUP BY {quote(arena_col)}"
     )
 
     output.executescript(SCHEMA)
@@ -243,6 +255,7 @@ def build(collection, cards, output, layout, limit=None):
     matched_names = set()
     stats = {
         "descriptions": 0,
+        "existing": 0,
         "colors": 0,
         "printings": 0,
         "duplicates": 0,
@@ -272,44 +285,61 @@ def build(collection, cards, output, layout, limit=None):
         described.add(name)
         matched_names.add(matched_name)
 
-        images = first_field(card, "image_uris") or {}
-        cursor = output.execute(
-            "INSERT INTO descriptions "
-            "(name, cost, value, type, text, power, toughness, "
-            " pic_small, pic_medium, pic_large) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                name,
-                joined_field(card, "mana_cost", " // "),
-                mana_value(card),
-                joined_field(card, "type_line", " // "),
-                joined_field(card, "oracle_text", "\n//\n"),
-                first_field(card, "power"),
-                first_field(card, "toughness"),
-                images.get("small"),
-                images.get("normal"),
-                images.get("large"),
-            ),
-        )
-        card_id = cursor.lastrowid
-        stats["descriptions"] += 1
-
-        for color in card_colors(card):
-            output.execute(
-                "INSERT INTO colors (card_id, color) VALUES (?, ?)",
-                (card_id, color),
+        row = output.execute(
+            "SELECT id FROM descriptions WHERE name = ?", (name,)
+        ).fetchone()
+        if row is not None:
+            # Already described by an earlier run: keep it as it is.
+            card_id = row[0]
+            stats["existing"] += 1
+        else:
+            images = first_field(card, "image_uris") or {}
+            cursor = output.execute(
+                "INSERT INTO descriptions "
+                "(name, cost, value, type, text, power, toughness, "
+                " pic_small, pic_medium, pic_large) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    name,
+                    joined_field(card, "mana_cost", " // "),
+                    mana_value(card),
+                    joined_field(card, "type_line", " // "),
+                    joined_field(card, "oracle_text", "\n//\n"),
+                    first_field(card, "power"),
+                    first_field(card, "toughness"),
+                    images.get("small"),
+                    images.get("normal"),
+                    images.get("large"),
+                ),
             )
-            stats["colors"] += 1
+            card_id = cursor.lastrowid
+            stats["descriptions"] += 1
+
+            for color in card_colors(card):
+                output.execute(
+                    "INSERT INTO colors (card_id, color) VALUES (?, ?)",
+                    (card_id, color),
+                )
+                stats["colors"] += 1
 
         for (arena_id, quantity) in owned_rows:
-            for ignored in range(quantity):
+            # "IS" also matches when the arena id is NULL.
+            present = output.execute(
+                "SELECT COUNT(*) FROM printings "
+                "WHERE card_id = ? AND arena_id IS ?",
+                (card_id, arena_id),
+            ).fetchone()[0]
+            missing = int(quantity or 0) - present
+            for ignored in range(missing):
                 output.execute(
                     "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
                     (card_id, arena_id),
                 )
-            stats["printings"] += quantity
+            if missing > 0:
+                stats["printings"] += missing
 
-        if limit is not None and stats["descriptions"] >= limit:
+        processed = stats["descriptions"] + stats["existing"]
+        if limit is not None and processed >= limit:
             stats["limit_reached"] = True
             break
 
@@ -335,22 +365,19 @@ def positive_int(text):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Build a card knowledge sqlite3 database from a card "
-        "collection database and a Scryfall bulk JSON file."
+        description="Build or update a card knowledge sqlite3 database from a "
+        "card collection database and a Scryfall bulk JSON file."
     )
     parser.add_argument("collection", help="sqlite3 database of owned cards")
     parser.add_argument("scryfall", help="Scryfall bulk JSONL file (oracle cards)")
     parser.add_argument(
         "-o", "--output", default="knowledge.db",
-        help="output sqlite3 database file (default: %(default)s)",
-    )
-    parser.add_argument(
-        "-f", "--force", action="store_true",
-        help="overwrite the output file if it already exists",
+        help="output sqlite3 database file; created if missing, otherwise "
+        "updated in place (default: %(default)s)",
     )
     parser.add_argument(
         "-l", "--limit", type=positive_int, metavar="N",
-        help="stop after writing N card descriptions (useful for testing "
+        help="stop after processing N owned cards (useful for testing "
         "with smaller samples)",
     )
     parser.add_argument("--table", help="collection table holding the owned cards")
@@ -365,14 +392,15 @@ def main():
 
     collection_path = Path(args.collection)
     output_path = Path(args.output)
-    temp_path = Path(str(output_path) + ".tmp")
 
     if not collection_path.is_file():
         die(f"collection database not found: {collection_path}")
     if not Path(args.scryfall).is_file():
         die(f"Scryfall file not found: {args.scryfall}")
-    if output_path.exists() and not args.force:
-        die(f"output file already exists: {output_path} (use --force to overwrite)")
+    if output_path.exists() and not output_path.is_file():
+        die(f"output path is not a file: {output_path}")
+    if output_path.resolve() == collection_path.resolve():
+        die("the output database cannot be the collection database")
 
     try:
         collection = sqlite3.connect(
@@ -384,31 +412,47 @@ def main():
 
     cards = load_scryfall(args.scryfall)
 
-    if temp_path.exists():
-        temp_path.unlink()
-    output = sqlite3.connect(str(temp_path))
+    created = not output_path.exists()
+    try:
+        output = sqlite3.connect(str(output_path))
+    except sqlite3.Error as exc:
+        collection.close()
+        die(f"cannot open output database {output_path}: {exc}")
+
     try:
         stats = build(collection, cards, output, layout, limit=args.limit)
-    except BaseException:
+    except BaseException as exc:
+        # Leave an existing database untouched and remove a half-built new one.
+        try:
+            output.rollback()
+        except sqlite3.Error:
+            pass
         output.close()
-        if temp_path.exists():
-            temp_path.unlink()
+        if created and output_path.exists():
+            output_path.unlink()
+        if isinstance(exc, sqlite3.Error):
+            die(f"database error while building {output_path}: {exc}")
         raise
     finally:
         collection.close()
     output.close()
-    os.replace(temp_path, output_path)
 
     table, name_col, arena_col, quantity_col = layout
-    print(f"Collection table: {table} (name: {name_col}, arena id: {arena_col})")
-    print(f"Wrote {output_path}")
-    print(f"  descriptions: {stats['descriptions']}")
-    print(f"  colors:       {stats['colors']}")
-    print(f"  printings:    {stats['printings']}")
+    print(
+        f"Collection table: {table} (name: {name_col}, arena id: {arena_col}, "
+        f"quantity: {quantity_col})"
+    )
+    print(f"{'Created' if created else 'Updated'} {output_path}")
+    print(
+        f"  descriptions added: {stats['descriptions']} "
+        f"({stats['existing']} already present)"
+    )
+    print(f"  colors added:       {stats['colors']}")
+    print(f"  printings added:    {stats['printings']}")
     if stats["duplicates"]:
         print(f"  skipped {stats['duplicates']} Scryfall entries with duplicate names")
     if stats["limit_reached"]:
-        print(f"  stopped early: reached the limit of {args.limit} description(s)")
+        print(f"  stopped early: reached the limit of {args.limit} card(s)")
     elif stats["unmatched"] > 0:
         print(
             f"warning: {stats['unmatched']} card name(s) in the collection were "
