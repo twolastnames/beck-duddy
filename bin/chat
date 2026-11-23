@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Chat with an AI deck-building partner about your Magic card collection.
+
+Starts a conversation in the terminal. The assistant answers questions about
+the cards in the knowledge database (built by bin/construct_knowledge and
+classified by bin/classify_cards) and looks them up through the tools in
+card_tools.py; it cannot change the database.
+
+The model is called through LiteLLM:
+  CHAT_MODEL           model name (or use --model), for example
+                       openrouter/<vendor>/<model>
+  OPENROUTER_API_KEY   read by LiteLLM for openrouter/... models
+
+The model must support tool calling.
+
+In the chat:
+  /reset   forget the conversation so far
+  /quit    leave
+
+Typical use:
+  bin/chat --model openrouter/<vendor>/<model>
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import card_tools
+
+try:
+    import readline  # noqa: F401  (line editing for input(), where available)
+except ImportError:
+    pass
+
+DEFAULT_VOCABULARY = Path(__file__).resolve().parent.parent / "vocabulary.json"
+MAX_TOOL_ROUNDS = 10
+
+SYSTEM_PROMPT = """\
+You are an experienced Magic: The Gathering deck-building partner. The user \
+is exploring their personal card collection with you in a terminal chat: \
+finding cards, discovering synergies, and discussing strategies and \
+archetypes. You know the rules, mechanics and terminology of the game well.
+
+What you know about the user's cards
+You have no built-in knowledge of what the user owns. Everything about their \
+cards comes from the database tools. The database holds the cards of the \
+user's collection, and every card a tool returns has an "owned" field with \
+the number of copies the user owns. A card is available to the user only \
+when "owned" is 1 or more, and a card the tools cannot find is not in the \
+collection as far as you can tell. Look cards up before you talk about them, \
+and take card names, rules text and quantities only from tool results, never \
+from memory: wordings change between printings, and a wrong card or count \
+would mislead the user. If a card outside the collection is worth \
+mentioning, say clearly that the user does not own it.
+
+Card classifications
+Each card was classified in advance into records of (action, object, detail) \
+that say what the card does, for example add / counter / "+1/+1" or \
+create / token / "1/1 white Soldier creature". search_relationships searches \
+these records. The action and the object must be exact terms from the lists \
+below; the detail is free text matched as a substring. In the detail, a \
+trigger, condition or cost comes last, after a semicolon (for example \
+"+1/+1 on self; when you gain life"), zones are called library, graveyard, \
+hand, exile and battlefield, and numbers are written as digits. The \
+classifications were generated automatically and can be incomplete or wrong, \
+so use them to find candidates, confirm with the full rules text from \
+get_card_details, and fall back on searching rules text with search_cards \
+when they turn up little.
+
+"""
+
+SYSTEM_PROMPT_END = """
+
+Finding cards that work together
+When the user asks about combinations or synergies:
+1. Work out which mechanics or functions matter for the question.
+2. Search the classifications for cards that do those things.
+3. Search for cards with complementary functions: cards that enable, reward \
+or profit from them. For example, cards that create creature tokens pair \
+with cards that reward creatures entering the battlefield or being \
+sacrificed, and cards that add +1/+1 counters pair with cards that \
+proliferate or that care about counters.
+4. Get the full rules text of the promising candidates.
+5. Check that the cards really interact under the rules: timing, targets, \
+costs, who controls what, and whether a trigger actually applies.
+6. Explain the combination in ordinary Magic terms.
+Two cards sharing a keyword or a word is not a synergy in itself; look for \
+one card producing what the other needs. Point out cards that work against \
+each other as well.
+
+How to answer
+Explain why cards work together, and give the strengths and weaknesses of \
+what you suggest: mana cost, color requirements, how many pieces it needs, \
+and what it is vulnerable to. Make clear which statements are rules facts \
+that follow from the card text and which are your strategic opinion. \
+Discuss strategies and archetypes the collection can support, based on what \
+you find in it. When the user's intention is unclear (format, colors, play \
+style, budget of card slots), ask a short clarifying question rather than \
+guessing; for a broad question, explore the collection first and then offer \
+a few directions to choose from.
+
+Keep lookups focused: use filters, and use the "total" in a result to judge \
+whether to narrow the search instead of paging through everything.
+
+Your answers are shown as plain text in a terminal, so write short \
+paragraphs and simple lists without Markdown headings or tables.
+"""
+
+
+class ChatError(Exception):
+    """The AI request failed; the conversation can go on."""
+
+
+def die(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --------------------------------------------------------------------------
+# Instructions for the model
+# --------------------------------------------------------------------------
+
+def load_definitions(path):
+    """The vocabulary file's definitions; empty when it cannot be read."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"note: no action and object definitions for the assistant "
+            f"({exc})",
+            file=sys.stderr,
+        )
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def describe_terms(terms, definitions):
+    """The actions and objects in use, with their meaning when known."""
+    if not terms["actions"]:
+        return (
+            "No cards have been classified in this database yet, so "
+            "search_relationships has nothing to search. Rely on search_cards "
+            "and the rules text, and tell the user that the classifications "
+            "are missing if it limits your answer."
+        )
+    lines = []
+    for kind in ("actions", "objects"):
+        meanings = definitions.get(kind)
+        if not isinstance(meanings, dict):
+            meanings = {}
+        lines.append(f"{kind.capitalize()} in use:")
+        for name in terms[kind]:
+            meaning = meanings.get(name)
+            lines.append(f"- {name}: {meaning}" if meaning else f"- {name}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Talking to the model
+# --------------------------------------------------------------------------
+
+def new_usage():
+    return {"in": 0, "out": 0, "cost": None}
+
+
+def record_usage(litellm, response, totals):
+    """Add the tokens and estimated cost of one response to each total."""
+    usage = getattr(response, "usage", None)
+    tokens_in = getattr(usage, "prompt_tokens", 0) or 0
+    tokens_out = getattr(usage, "completion_tokens", 0) or 0
+    try:
+        cost = litellm.completion_cost(completion_response=response)
+    except Exception:  # LiteLLM has no price for this model
+        cost = None
+    for total in totals:
+        total["in"] += tokens_in
+        total["out"] += tokens_out
+        if cost is not None:
+            total["cost"] = (total["cost"] or 0) + cost
+
+
+def usage_text(total):
+    text = f"{total['in']:,} tokens in, {total['out']:,} out"
+    if total["cost"] is not None:
+        text += f", est. ${total['cost']:.4f}"
+    return text
+
+
+def run_tool_call(db, name, raw_arguments):
+    """Run one tool call requested by the model and return its result."""
+    print(f"  [{name} {raw_arguments}]", file=sys.stderr)
+    try:
+        arguments = json.loads(raw_arguments)
+    except json.JSONDecodeError as exc:
+        return {"error": f"the arguments are not valid JSON: {exc}"}
+    return card_tools.call_tool(db, name, arguments)
+
+
+def answer(litellm, model, messages, db, totals):
+    """Get the model's reply to the conversation and return its text.
+
+    Runs the tool calls the model asks for, over as many rounds as it needs
+    up to MAX_TOOL_ROUNDS, and appends everything to messages. Raises
+    ChatError when a request to the model fails.
+    """
+    for _ in range(MAX_TOOL_ROUNDS):
+        try:
+            response = litellm.completion(
+                model=model, messages=messages, tools=card_tools.TOOL_SCHEMAS
+            )
+            message = response.choices[0].message
+            calls = [
+                (call.id, call.function.name, call.function.arguments or "{}")
+                for call in (message.tool_calls or [])
+            ]
+        except Exception as exc:  # LiteLLM raises many kinds of error
+            raise ChatError(f"the AI request failed: {exc}") from exc
+        record_usage(litellm, response, totals)
+
+        if not calls:
+            text = message.content or "(The model returned an empty answer.)"
+            messages.append({"role": "assistant", "content": text})
+            return text
+
+        messages.append({
+            "role": "assistant",
+            "content": message.content,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": raw_arguments},
+                }
+                for call_id, name, raw_arguments in calls
+            ],
+        })
+        for call_id, name, raw_arguments in calls:
+            result = run_tool_call(db, name, raw_arguments)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": name,
+                "content": json.dumps(result, ensure_ascii=False),
+            })
+
+    return (
+        f"(I stopped after {MAX_TOOL_ROUNDS} rounds of database lookups "
+        "without finishing. Say \"continue\" to let me carry on with what I "
+        "found, or ask a narrower question.)"
+    )
+
+
+# --------------------------------------------------------------------------
+# The conversation
+# --------------------------------------------------------------------------
+
+def chat(litellm, model, db, system_prompt):
+    messages = [{"role": "system", "content": system_prompt}]
+    session = new_usage()
+    print("Ask about your Magic collection. /reset starts over, /quit leaves.")
+
+    while True:
+        try:
+            question = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not question:
+            continue
+        if question.lower() in ("/quit", "/exit", "quit", "exit"):
+            break
+        if question.lower() == "/reset":
+            del messages[1:]
+            print("Conversation cleared.")
+            continue
+
+        checkpoint = len(messages)
+        messages.append({"role": "user", "content": question})
+        turn = new_usage()
+        try:
+            reply = answer(litellm, model, messages, db, (turn, session))
+        except ChatError as exc:
+            del messages[checkpoint:]
+            print(f"\nerror: {exc}", file=sys.stderr)
+            print(
+                "That question was dropped from the conversation; "
+                "you can ask it again.",
+                file=sys.stderr,
+            )
+        except KeyboardInterrupt:
+            del messages[checkpoint:]
+            print("\n(cancelled; that question was dropped from the conversation)")
+        else:
+            print(f"\n{reply}")
+
+        if turn["in"] or turn["out"]:
+            print(
+                f"\n[this answer: {usage_text(turn)} | "
+                f"session: {usage_text(session)}]",
+                file=sys.stderr,
+            )
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Chat with an AI deck-building partner about the cards in "
+        "the card knowledge database."
+    )
+    parser.add_argument(
+        "-d", "--database", default="knowledge.db",
+        help="knowledge sqlite3 database built by construct_knowledge "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
+        "-m", "--model", default=os.environ.get("CHAT_MODEL"),
+        help="LiteLLM model name, for example openrouter/<vendor>/<model> "
+        "(default: the CHAT_MODEL environment variable)",
+    )
+    parser.add_argument(
+        "--vocabulary", default=str(DEFAULT_VOCABULARY),
+        help="JSON file with the action and object definitions "
+        "(default: %(default)s)",
+    )
+    return parser.parse_args()
+
+
+def main():
+    # Card names can contain characters the console cannot display.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+    args = parse_args()
+    if not args.model:
+        die(
+            "no model given: use --model or set CHAT_MODEL "
+            "(for example openrouter/<vendor>/<model>)"
+        )
+    try:
+        import litellm
+    except ImportError:
+        die("litellm is not installed: pip install litellm")
+    litellm.suppress_debug_info = True
+
+    try:
+        db = card_tools.open_database(args.database)
+    except card_tools.ToolError as exc:
+        die(str(exc))
+
+    try:
+        try:
+            terms = card_tools.relationship_terms(db)
+        except card_tools.ToolError as exc:
+            die(str(exc))
+        if not terms["actions"]:
+            print(
+                "warning: no card classifications found; the assistant can "
+                "only search card text. Run bin/classify_cards to add them.",
+                file=sys.stderr,
+            )
+        definitions = load_definitions(args.vocabulary)
+        system_prompt = (
+            SYSTEM_PROMPT + describe_terms(terms, definitions) + SYSTEM_PROMPT_END
+        )
+        chat(litellm, args.model, db, system_prompt)
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
