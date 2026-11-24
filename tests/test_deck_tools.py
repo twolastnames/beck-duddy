@@ -40,7 +40,8 @@ chat = load_chat()
 
 # Owned in the sample cards: 4 Llanowar Elves, 2 Shock, 1 Forest (basic land),
 # 1 Fire // Ice, 1 Delver of Secrets, 1 Lurrus, 1 Atraxa, no Lost Relic;
-# Mystery Card is not in the database.
+# Mystery Card is not in the database. The text is written the way the
+# export writes a deck.
 DECK = (
     "About\nName Test Deck\n\n"
     "Companion\n"
@@ -56,6 +57,8 @@ DECK = (
     "1 Lurrus of the Dream-Den\n"
     "1 Delver of Secrets\n"
 )
+# DECK after one Shock was removed from the mainboard.
+DECK_WITH_2_SHOCKS = DECK.replace("3 Shock", "2 Shock")
 
 
 def reply(text=None, calls=()):
@@ -116,7 +119,10 @@ class DeckToolsTest(unittest.TestCase):
 
         self.decks = self.folder / "decks"
         self.decks.mkdir()
+        # The folders for saved copies and exported files; they do not exist
+        # until a deck is saved or exported.
         self.saved = self.decks / "saved"
+        self.exports = self.decks / "exports"
         self.source = self.write(DECK)
         self.session = deck_tools.DeckSession(self.db, self.decks)
         self.prompts = []
@@ -129,8 +135,18 @@ class DeckToolsTest(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
+    @staticmethod
+    def read(path):
+        return path.read_text(encoding="utf-8")
+
     def call(self, name, arguments=None):
         return self.session.call_tool(name, {} if arguments is None else arguments)
+
+    def remove_a_shock(self):
+        return self.call(
+            "remove_card",
+            {"card_id": self.shock, "quantity": 1, "section": "mainboard"},
+        )
 
     def refused(self, name, arguments, text):
         """The call is refused with this text and leaves the deck as it was."""
@@ -139,6 +155,7 @@ class DeckToolsTest(unittest.TestCase):
         result = self.call(name, arguments)
         self.assertIn(text, result.get("error", ""))
         self.assertNotIn("done", result)
+        self.assertNotIn("file", result)
         self.assertEqual(self.call("get_current_deck"), before)
         self.assertEqual(self.session.revision, revision)
 
@@ -183,7 +200,7 @@ class DeckToolsTest(unittest.TestCase):
                 "get_collection",
                 "import_deck", "get_current_deck", "get_deck_summary",
                 "add_card", "remove_card", "move_card", "replace_card",
-                "save_deck",
+                "save_deck", "export_deck",
             ],
         )
 
@@ -337,7 +354,7 @@ class DeckToolsTest(unittest.TestCase):
                     "error", self.session.call_tool("import_deck", arguments)
                 )
         self.assertIn("error", self.call("get_current_deck", {"section": "x"}))
-        for name in ("export_deck", "delete_file", "run_sql"):
+        for name in ("delete_file", "write_file", "run_sql"):
             with self.subTest(tool=name):
                 self.assertEqual(
                     self.call(name), {"error": f"unknown tool: {name}"}
@@ -375,12 +392,14 @@ class DeckToolsTest(unittest.TestCase):
             ("add_card", card),
             ("remove_card", card),
             ("save_deck", {}),
+            ("export_deck", {}),
         ):
             with self.subTest(tool=name):
                 self.assertIn(
                     "no deck is loaded", self.call(name, arguments)["error"]
                 )
         self.assertFalse(self.saved.exists())
+        self.assertFalse(self.exports.exists())
 
     def test_add_card(self):
         self.call("import_deck", {"file_path": "deck.txt"})
@@ -583,9 +602,8 @@ class DeckToolsTest(unittest.TestCase):
         self.assertEqual(self.source_state(), before)
 
     def test_import_does_not_discard_unsaved_changes(self):
-        remove = {"card_id": self.shock, "quantity": 1, "section": "mainboard"}
         first = self.call("import_deck", {"file_path": "deck.txt"})
-        self.call("remove_card", remove)
+        self.remove_a_shock()
         changed = self.call("get_current_deck")
 
         result = self.call("import_deck", {"file_path": "deck.txt"})
@@ -599,9 +617,195 @@ class DeckToolsTest(unittest.TestCase):
         self.assertFalse(self.session.has_unsaved_changes())
 
         # After saving, nothing would be lost.
-        self.call("remove_card", remove)
+        self.remove_a_shock()
         self.call("save_deck")
         self.assertEqual(self.call("import_deck", {"file_path": "deck.txt"}), first)
+
+        # Nor after exporting.
+        self.remove_a_shock()
+        self.assertIn("file", self.call("export_deck"))
+        self.assertEqual(self.call("import_deck", {"file_path": "deck.txt"}), first)
+
+    # ----------------------------------------------------------------------
+    # Exporting the deck
+    # ----------------------------------------------------------------------
+
+    def test_export_deck(self):
+        before = self.source_state()
+        self.call("import_deck", {"file_path": "deck.txt"})
+        path = self.exports / "Test Deck.txt"
+
+        # Without a name, the file is named after the deck.
+        result = self.call("export_deck")
+        self.assertEqual(
+            result,
+            {
+                "done": "exported the working deck to a new MTG Arena deck file",
+                "file": str(path),
+                "file_name": "Test Deck.txt",
+                "folder": str(self.exports),
+                "issues": self.call("get_current_deck")["issues"],
+            },
+        )
+        self.assertEqual(self.kinds(result), ["unknown", "unowned", "unowned"])
+        self.assertEqual(self.read(path), DECK)
+
+        # The file is written from the working deck as it is now.
+        self.remove_a_shock()
+        self.assertTrue(self.session.has_unsaved_changes())
+        result = self.call("export_deck", {"file_name": "My Green Deck"})
+        named = self.exports / "My Green Deck.txt"
+        self.assertEqual(result["file"], str(named))
+        self.assertEqual(result["file_name"], "My Green Deck.txt")
+        self.assertEqual(result["folder"], str(self.exports))
+        self.assertEqual(self.kinds(result), ["unknown", "unowned"])
+        self.assertEqual(self.read(named), DECK_WITH_2_SHOCKS)
+        self.assertFalse(self.session.has_unsaved_changes())
+
+        # Exporting changes neither the working deck nor any other file.
+        self.assertEqual(self.session.revision, 2)
+        self.assertEqual(self.read(path), DECK)
+        self.assertEqual(self.source_state(), before)
+
+    def test_export_deck_names_and_existing_files(self):
+        before = self.source_state()
+        self.write("Deck\n2 Shock\n", "plain.txt")
+        self.call("import_deck", {"file_path": "deck.txt"})
+
+        names = [
+            self.call("export_deck", arguments)["file_name"]
+            for arguments in (
+                {},
+                {},
+                {"file_name": "Test Deck"},
+                {"file_name": "Test Deck.txt"},
+                {"file_name": "deck"},
+                {"file_name": " "},
+                {"file_name": "sub/Other Name"},
+            )
+        ]
+        self.assertEqual(
+            names,
+            [
+                "Test Deck.txt", "Test Deck-2.txt", "Test Deck-3.txt",
+                "Test Deck-4.txt", "deck.txt", "Test Deck-5.txt",
+                "Other Name.txt",
+            ],
+        )
+        self.assertTrue((self.exports / "sub" / "Other Name.txt").is_file())
+
+        # A later export leaves the earlier files as they were.
+        self.remove_a_shock()
+        result = self.call("export_deck")
+        self.assertEqual(result["file_name"], "Test Deck-6.txt")
+        self.assertEqual(self.read(self.exports / "Test Deck.txt"), DECK)
+        self.assertEqual(self.read(self.exports / "Test Deck-5.txt"), DECK)
+        self.assertEqual(
+            self.read(self.exports / "Test Deck-6.txt"), DECK_WITH_2_SHOCKS
+        )
+
+        # A deck without a name gives a file called "deck".
+        self.call("import_deck", {"file_path": "plain.txt"})
+        result = self.call("export_deck")
+        self.assertEqual(result["file_name"], "deck-2.txt")
+        self.assertEqual(self.read(self.exports / "deck-2.txt"), "Deck\n2 Shock\n")
+        self.assertEqual(self.read(self.exports / "deck.txt"), DECK)
+
+        # Even when the export folder is the deck folder and the imported
+        # file itself is asked for, a new file is created next to it.
+        session = deck_tools.DeckSession(self.db, self.decks, self.decks)
+        session.call_tool("import_deck", {"file_path": "deck.txt"})
+        result = session.call_tool("export_deck", {"file_name": "deck.txt"})
+        self.assertEqual(result["file"], str(self.decks / "deck-2.txt"))
+        self.assertEqual(self.read(self.decks / "deck-2.txt"), DECK)
+        self.assertEqual(self.source_state(), before)
+
+    def test_exported_file_can_be_imported_again(self):
+        before = self.source_state()
+        self.call("import_deck", {"file_path": "deck.txt"})
+        self.call(
+            "replace_card",
+            {
+                "card_name": "Mystery Card", "replacement_card_id": self.atraxa,
+                "quantity": 1, "section": "mainboard",
+            },
+        )
+        self.call(
+            "move_card",
+            {
+                "card_id": self.delver, "quantity": 1,
+                "from_section": "sideboard", "to_section": "mainboard",
+            },
+        )
+        exported = self.call("get_current_deck")
+        result = self.call("export_deck")
+        self.assertEqual(
+            self.session.deck_files(), ["deck.txt", "exports/Test Deck.txt"]
+        )
+
+        again = self.call("import_deck", {"file_path": "exports/Test Deck.txt"})
+        self.assertEqual(again["source_file"], result["file"])
+        for key in ("name", "format", "sections", "issues"):
+            with self.subTest(key=key):
+                self.assertEqual(again[key], exported[key])
+        self.assertEqual(
+            self.cards(again, "mainboard"),
+            [
+                ("Llanowar Elves", 4), ("Shock", 3), ("Fire /// Ice", 1),
+                ("Mystery Card", 1), ("Lost Relic", 1), ("Forest", 10),
+                ("Atraxa, Praetors' Voice", 1), ("Delver of Secrets", 1),
+            ],
+        )
+        self.assertEqual(self.source_state(), before)
+
+    def test_refused_exports(self):
+        self.write("Deck\n1 Forest\n", "tiny.txt")
+        self.call("import_deck", {"file_path": "deck.txt"})
+
+        outside = "is not inside the export folder"
+        for arguments, text in (
+            ({"file_name": "../escape"}, outside),
+            ({"file_name": "sub/../../escape"}, outside),
+            ({"file_name": str(self.folder / "outside.txt")}, outside),
+            ({"file_name": "bad:name"}, "not a usable file name"),
+            ({"file_name": 5}, "file_name must be text"),
+            ({"file_name": "copy", "overwrite": True}, "unknown argument"),
+        ):
+            with self.subTest(arguments=arguments):
+                self.refused("export_deck", arguments, text)
+
+        # A deck without cards cannot be exported.
+        self.call("import_deck", {"file_path": "tiny.txt"})
+        self.call(
+            "remove_card",
+            {"card_id": self.forest, "quantity": 1, "section": "mainboard"},
+        )
+        self.refused("export_deck", {}, "no cards to export")
+        self.assertTrue(self.session.has_unsaved_changes())
+
+        # No file was created anywhere.
+        self.assertFalse(self.exports.exists())
+        self.assertFalse((self.decks / "escape.txt").exists())
+        self.assertFalse((self.folder / "escape.txt").exists())
+        self.assertFalse((self.folder / "outside.txt").exists())
+
+    def test_export_file_cannot_be_created(self):
+        # The export folder cannot be used, because a file has its name.
+        blocked = self.write("not a folder\n", "blocked", self.folder)
+        session = deck_tools.DeckSession(self.db, self.decks, blocked)
+        session.call_tool("import_deck", {"file_path": "deck.txt"})
+        session.call_tool(
+            "remove_card",
+            {"card_id": self.shock, "quantity": 1, "section": "mainboard"},
+        )
+
+        result = session.call_tool("export_deck", {})
+        self.assertIn("cannot create the deck file", result["error"])
+        self.assertNotIn("done", result)
+        self.assertNotIn("file", result)
+        # The changes still count as not exported.
+        self.assertTrue(session.has_unsaved_changes())
+        self.assertEqual(self.read(blocked), "not a folder\n")
 
     # ----------------------------------------------------------------------
     # The chat
@@ -691,6 +895,86 @@ class DeckToolsTest(unittest.TestCase):
         self.assertEqual(self.session.revision, 3)
         self.assertFalse(self.session.has_unsaved_changes())
         self.assertEqual((usage["in"], usage["out"]), (40, 20))
+        self.assertEqual(self.source_state(), before)
+
+    def test_model_exports_the_deck(self):
+        before = self.source_state()
+        exported = self.exports / "My Green Deck.txt"
+        model = FakeModel([
+            reply(calls=[("import_deck", {"file_path": "deck.txt"})]),
+            reply(calls=[(
+                "remove_card",
+                {"card_id": self.shock, "quantity": 1, "section": "mainboard"},
+            )]),
+            reply(calls=[
+                ("export_deck", {"file_name": "My Green Deck"}),
+                ("export_deck", {"file_name": "../escape"}),
+            ]),
+            reply(calls=[
+                ("import_deck", {"file_path": "exports/My Green Deck.txt"}),
+            ]),
+            reply("The deck was exported."),
+        ])
+        messages = [
+            {"role": "system", "content": "system prompt"},
+            {
+                "role": "user",
+                "content": "Import deck.txt, remove a Shock and export it as "
+                "My Green Deck.",
+            },
+        ]
+        usage = chat.new_usage()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            text = chat.answer(model, "test-model", messages, self.session, (usage,))
+
+        self.assertEqual(text, "The deck was exported.")
+        results = [
+            json.loads(message["content"])
+            for message in messages if message["role"] == "tool"
+        ]
+        self.assertEqual(
+            results[2]["done"],
+            "exported the working deck to a new MTG Arena deck file",
+        )
+        self.assertEqual(results[2]["file"], str(exported))
+        self.assertEqual(results[2]["file_name"], "My Green Deck.txt")
+        self.assertEqual(results[2]["folder"], str(self.exports))
+        self.assertEqual(self.kinds(results[2]), ["unknown", "unowned"])
+        self.assertIn("is not inside the export folder", results[3]["error"])
+        self.assertNotIn("file", results[3])
+
+        # Python wrote the file, from the working deck.
+        self.assertEqual(self.read(exported), DECK_WITH_2_SHOCKS)
+        self.assertEqual(os.listdir(self.exports), ["My Green Deck.txt"])
+        self.assertFalse((self.decks / "escape.txt").exists())
+
+        # The exported file was imported again as the same deck.
+        self.assertEqual(results[4]["source_file"], str(exported))
+        self.assertEqual(results[4]["name"], "Test Deck")
+        self.assertEqual(
+            self.cards(results[4], "mainboard"),
+            [
+                ("Llanowar Elves", 4), ("Shock", 2), ("Fire /// Ice", 1),
+                ("Mystery Card", 2), ("Lost Relic", 1), ("Forest", 10),
+            ],
+        )
+        self.assertEqual(
+            self.cards(results[4], "sideboard"),
+            [("Lurrus of the Dream-Den", 1), ("Delver of Secrets", 1)],
+        )
+        self.assertEqual(self.kinds(results[4]), ["unknown", "unowned"])
+
+        # The application shows the user what was and was not done.
+        shown = err.getvalue()
+        self.assertIn(
+            "    done: exported the working deck to a new MTG Arena deck file",
+            shown,
+        )
+        self.assertIn(f"    file: {exported}", shown)
+        self.assertIn("    error: ../escape is not inside the export folder", shown)
+
+        self.assertEqual((usage["in"], usage["out"]), (50, 25))
         self.assertEqual(self.source_state(), before)
 
     def test_chat_commands(self):
@@ -824,6 +1108,66 @@ class DeckToolsTest(unittest.TestCase):
                 ("Llanowar Elves", 4), ("Shock", 3), ("Fire /// Ice", 1),
                 ("Mystery Card", 2), ("Lost Relic", 1), ("Forest", 9),
             ],
+        )
+        self.assertEqual(self.source_state(), before)
+
+    def test_chat_with_exports(self):
+        before = self.source_state()
+        model = FakeModel([
+            reply(calls=[(
+                "remove_card",
+                {"card_id": self.shock, "quantity": 1, "section": "mainboard"},
+            )]),
+            reply(calls=[("export_deck", {})]),
+            reply("One Shock was removed and the deck was exported."),
+        ])
+        out, err = self.run_chat(model, [
+            "/export",
+            f"/import {self.source}",
+            "/export",
+            "/export My Green Deck",
+            "/export \"My Green Deck\"",
+            "/export ../escape",
+            "Remove a Shock and export the deck.",
+            "/quit",
+        ])
+
+        # The /export command, without the model.
+        self.assertIn("error: no deck is loaded", err)
+        self.assertIn(f"Exported to {self.exports / 'Test Deck.txt'}", out)
+        self.assertIn(f"Exported to {self.exports / 'My Green Deck.txt'}", out)
+        self.assertIn(f"Exported to {self.exports / 'My Green Deck-2.txt'}", out)
+        self.assertIn("is not inside the export folder", err)
+
+        # The export asked of the model.
+        self.assertEqual(
+            model.requests[0][-1]["content"],
+            f"{chat.IMPORT_NOTE}\n\nRemove a Shock and export the deck.",
+        )
+        self.assertIn("[export_deck {}]", err)
+        self.assertIn(f"    file: {self.exports / 'Test Deck-2.txt'}", err)
+        self.assertIn("One Shock was removed and the deck was exported.", out)
+        self.assertEqual(model.replies, [])
+
+        # Every export is a new file, and no other file was created.
+        self.assertEqual(
+            sorted(os.listdir(self.exports)),
+            [
+                "My Green Deck-2.txt", "My Green Deck.txt",
+                "Test Deck-2.txt", "Test Deck.txt",
+            ],
+        )
+        for name in ("Test Deck.txt", "My Green Deck.txt", "My Green Deck-2.txt"):
+            with self.subTest(file=name):
+                self.assertEqual(self.read(self.exports / name), DECK)
+        self.assertEqual(
+            self.read(self.exports / "Test Deck-2.txt"), DECK_WITH_2_SHOCKS
+        )
+        self.assertFalse((self.decks / "escape.txt").exists())
+
+        # The changes were exported, so leaving does not ask about them.
+        self.assertEqual(
+            [prompt for prompt in self.prompts if "[y/N]" in prompt], []
         )
         self.assertEqual(self.source_state(), before)
 

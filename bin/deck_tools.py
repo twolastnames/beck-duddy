@@ -5,14 +5,17 @@ that was imported last, as a working_deck.WorkingDeck, which keeps the
 imported deck and a separate copy in memory that the tools change. It also
 knows the folders that may be used:
 
-  decks_dir  the only folder the assistant can read deck files from
-  saved_dir  where saved working copies are created ("saved" inside it)
+  decks_dir   the only folder the assistant can read deck files from
+  export_dir  the only folder exported deck files are created in
+              ("exports" inside the deck folder unless another is given)
+  saved_dir   where saved working copies are created ("saved" inside it)
 
 The tools offered to the model are narrow: each checks its arguments and
-calls working_deck.py, which enforces the rules (only cards the user owns,
-no more copies than owned). Deck files are only ever read (see
-decks.import_deck); changes are made to the working deck in memory, and
-save_deck only ever creates a new file. Problems are returned to the model
+calls working_deck.py or decks.py, which enforce the rules (only cards the
+user owns, no more copies than owned, files inside the approved folders).
+Deck files are only ever read (see decks.import_deck); changes are made to
+the working deck in memory, and save_deck and export_deck only ever create
+a new file (see decks.write_new_file). Problems are returned to the model
 as {"error": message}.
 
 DeckSession.call_tool runs any tool of the chat: the deck tools here and,
@@ -42,13 +45,15 @@ NO_DECK = (
     "to type /import followed by the path of the file"
 )
 UNSAVED_CHANGES = (
-    "the working deck has changes that were not saved, and importing a deck "
-    "would discard them: save the deck with save_deck first, or ask the user "
-    "and then import with discard_changes set to true"
+    "the working deck has changes that were not saved or exported, and "
+    "importing a deck would discard them: ask the user whether to export or "
+    "save the deck first; if they agree to lose the changes, import with "
+    "discard_changes set to true"
 )
 SAVED_NOTE = (
     "This is a working copy in the application's own format, not a file for "
-    "MTG Arena. The chat cannot open saved copies again yet."
+    "MTG Arena. The chat cannot open saved copies again yet. Use export_deck "
+    "for a file that MTG Arena, or a later import, can read."
 )
 
 
@@ -60,18 +65,23 @@ class DeckSession:
     """The working deck of one chat and the folders its files may be in.
 
     db is the card knowledge database as opened by card_tools.open_database.
-    decks_dir is the deck folder. working is the WorkingDeck, or None until
-    a deck is imported. revision goes up every time the working deck is
-    imported or changed.
+    decks_dir is the deck folder; export_dir is the folder for exported deck
+    files, by default "exports" inside the deck folder. working is the
+    WorkingDeck, or None until a deck is imported. revision goes up every
+    time the working deck is imported or changed.
     """
 
-    def __init__(self, db, decks_dir):
+    def __init__(self, db, decks_dir, export_dir=None):
         self.db = db
         self.decks_dir = Path(decks_dir).resolve()
+        self.export_dir = (
+            Path(export_dir).resolve() if export_dir
+            else self.decks_dir / "exports"
+        )
         self.saved_dir = self.decks_dir / "saved"
         self.working = None
         self.revision = 0
-        self._kept = None  # the working deck as last imported or saved
+        self._kept = None  # the working deck as last imported, saved or exported
 
     def _state(self):
         return dataclasses.asdict(self.working.get_current_deck())
@@ -83,7 +93,10 @@ class DeckSession:
         return self.working
 
     def has_unsaved_changes(self):
-        """Whether the working deck was changed since it was imported or saved."""
+        """Whether the working deck was changed since it was last put in a file.
+
+        That is: since it was imported, saved or exported.
+        """
         return self.working is not None and self._state() != self._kept
 
     def deck_files(self):
@@ -139,6 +152,19 @@ class DeckSession:
         the deck; an existing file is never replaced.
         """
         path = self.deck().save_deck(self.saved_dir, name)
+        self._kept = self._state()
+        return path
+
+    def export(self, file_name=None):
+        """Write the working deck to a new MTG Arena deck file. Returns its path.
+
+        The file is created inside export_dir and nowhere else, and is named
+        file_name, or else after the deck. An existing file is never
+        replaced, so the path returned can differ from the name asked for.
+        DeckError is raised, and no file is created, when there is no deck,
+        the deck cannot be written or the name leads outside the folder.
+        """
+        path = self.deck().export_deck(file_name or None, self.export_dir)
         self._kept = self._state()
         return path
 
@@ -319,6 +345,15 @@ def integer(value, name):
     return value
 
 
+def optional_name(value, name):
+    """An optional name sent by the model; None when it is left out or blank."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise decks.DeckError(f"{name} must be text")
+    return value.strip() or None
+
+
 def card_reference(args):
     """The card of the deck a call is about: a card id, or an entry's name."""
     if args.get("card_id") is not None:
@@ -415,14 +450,26 @@ def replace_card(session, args):
 
 
 def save_deck(session, args):
-    name = args.get("name")
-    if name is not None and not isinstance(name, str):
-        raise decks.DeckError("name must be text")
-    path = session.save(name or None)
+    path = session.save(optional_name(args.get("name"), "name"))
     return {
         "done": "saved a working copy of the deck",
         "file": str(path),
         "note": SAVED_NOTE,
+    }
+
+
+def export_deck(session, args):
+    file_name = optional_name(args.get("file_name"), "file_name")
+    # Looked up before the file is written, so that nothing can fail after a
+    # file was created and leave that file unreported.
+    issues = deck_issues(session.deck())
+    path = session.export(file_name)
+    return {
+        "done": "exported the working deck to a new MTG Arena deck file",
+        "file": str(path),
+        "file_name": path.name,
+        "folder": str(path.parent),
+        "issues": [issue_info(issue) for issue in issues],
     }
 
 
@@ -466,7 +513,8 @@ TOOLS = {
         "user owns (unowned). Those cards stay in the deck. When the import "
         "fails, the result has \"error\" and \"deck_files\", the files that "
         "can be imported. Importing is refused while the working deck has "
-        "changes that were not saved, unless discard_changes is true.",
+        "changes that were not saved or exported, unless discard_changes is "
+        "true.",
         {
             "file_path": {
                 "type": "string",
@@ -482,7 +530,8 @@ TOOLS = {
             "discard_changes": {
                 "type": "boolean",
                 "description": "Set this to true only after the user agreed "
-                "to lose the changes of the working deck that were not saved.",
+                "to lose the changes of the working deck that were not saved "
+                "or exported.",
             },
         },
         ("file_path",),
@@ -581,16 +630,42 @@ TOOLS = {
     "save_deck": (
         save_deck,
         "Save the working deck as a working copy in the application's own "
-        "format (not a file for MTG Arena). A new file is always created and "
-        "no existing file is replaced, so the name can differ from the one "
-        "asked for: \"file\" in the result is the path of the file that was "
-        "created. The deck was saved only if the result has \"file\". Saved "
-        "copies cannot be opened again in the chat yet.",
+        "format (not a file for MTG Arena; use export_deck for that). A new "
+        "file is always created and no existing file is replaced, so the "
+        "name can differ from the one asked for: \"file\" in the result is "
+        "the path of the file that was created. The deck was saved only if "
+        "the result has \"file\". Saved copies cannot be opened again in the "
+        "chat yet.",
         {
             "name": {
                 "type": "string",
                 "description": "Name for the saved copy; the deck's name when "
                 "left out.",
+            },
+        },
+        (),
+    ),
+    "export_deck": (
+        export_deck,
+        "Write the working deck to a new MTG Arena deck file (.txt) in the "
+        "export folder. The application writes the file from the working "
+        "deck; you do not supply its contents. A new file is always created "
+        "and no existing file is ever replaced, so the name can differ from "
+        "the one asked for: \"file\" in the result is the full path of the "
+        "file that was created, \"file_name\" its name and \"folder\" the "
+        "folder it is in. The deck was exported only if the result has "
+        "\"file\"; an \"error\" means that no file was created. \"issues\" "
+        "lists what still needs attention in the exported deck, such as "
+        "cards the user does not own or that were not identified; those "
+        "cards are written to the file as they are in the deck.",
+        {
+            "file_name": {
+                "type": "string",
+                "description": "Name for the file, for example \"My Green "
+                "Deck\"; \".txt\" is added. It names the file only: the "
+                "deck's name inside the file is not changed. The file is "
+                "always created inside the export folder. Leave it out to "
+                "name the file after the deck.",
             },
         },
         (),
