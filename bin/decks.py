@@ -1,4 +1,4 @@
-"""MTG Arena deck files: reading one into a structured deck.
+"""MTG Arena deck files: reading one into a structured deck, writing a new one.
 
 A deck file in the text format that MTG Arena exports is turned into a Deck:
 four sections (commander, companion, mainboard, sideboard) of DeckCard
@@ -13,12 +13,18 @@ together with a list of Issue: everything that could not be read, identified
 or covered by the user's collection. Entries are never dropped or swapped
 for another card because of such a problem.
 
+serialize_deck turns a Deck back into the text of a deck file and
+export_deck writes that text to a new file. The text is made from the deck
+alone, so the same deck always gives the same text.
+
 Card identity and ownership come from the card knowledge database through
 card_tools. That database has no set codes or collector numbers, so printing
 information is kept as the deck file wrote it and is not checked.
 
-Deck files are only ever opened for reading, and their contents are treated
-as data: nothing in them is executed. Nothing here talks to an AI model.
+Files: deck files that are imported are only ever opened for reading, and
+their contents are treated as data: nothing in them is executed. Writing
+only ever creates a new file (see write_new_file): no existing file is
+replaced or changed. Nothing here talks to an AI model.
 """
 
 import re
@@ -39,6 +45,11 @@ FILE_HEADINGS = {
     "deck": "mainboard",
     "sideboard": "sideboard",
 }
+# The heading written for each section: About, Commander, Companion, Deck,
+# Sideboard.
+HEADINGS = {
+    section: heading.capitalize() for heading, section in FILE_HEADINGS.items()
+}
 
 # "4 Card Name", "4x Card Name", "4 Card Name (SET)", "4 Card Name (SET) 123"
 CARD_LINE = re.compile(
@@ -46,16 +57,26 @@ CARD_LINE = re.compile(
     r"(?:\s+\((?P<set>[A-Za-z0-9]+)\)(?:\s+(?P<number>\S+))?)?$"
 )
 # "Name Example Deck", "Name: Example Deck"
-NAME_LINE = re.compile(r"^name(?:(?:\s*:\s*|\s+)(?P<name>.*))?$", re.IGNORECASE)
+NAME_LINE = re.compile(r"^name(?:(?:\s+|\s*:\s*)(?P<name>.*))?$", re.IGNORECASE)
+
+# Card types whose two-part cards MTG Arena writes as "Front /// Back".
+SPLIT_CARD_TYPES = ("Instant", "Sorcery", "Room")
 
 MAX_FILE_BYTES = 1_000_000
 MAX_LINE_LENGTH = 200
 MAX_SHOWN_LENGTH = 80
 MAX_UNREADABLE = 20
 
+MAX_STEM_LENGTH = 80
+MAX_NEW_FILE_ATTEMPTS = 1000
+UNUSABLE_IN_FILE_NAMES = '<>:"|?*\\'
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
+}
+
 
 class DeckError(Exception):
-    """A deck file could not be used at all; the message says why."""
+    """A deck could not be read or written; the message says why."""
 
 
 @dataclass
@@ -63,10 +84,10 @@ class DeckCard:
     """Copies of one card in one section of a deck.
 
     card_id is the card's id in the descriptions table, or None when the name
-    could not be matched to exactly one card. card_name is the name as the
-    deck file wrote it. set_code and collector_number say which printing,
-    when the deck file gave one; two printings of the same card are two
-    entries with the same card_id.
+    could not be matched to exactly one card. card_name is the name as deck
+    files write it. set_code and collector_number say which printing, when
+    the deck file gave one; two printings of the same card are two entries
+    with the same card_id.
     """
     card_id: Optional[int]
     quantity: int
@@ -406,3 +427,186 @@ def import_deck(db, file_path, directory=None, deck_format=None):
     except sqlite3.Error as exc:
         raise DeckError(f"database error while importing {path}: {exc}") from exc
     return deck, issues
+
+
+# --------------------------------------------------------------------------
+# Serializing: Deck -> text
+# --------------------------------------------------------------------------
+
+def arena_name(name, type_line):
+    """The name MTG Arena deck files use for a card of the card database.
+
+    The database names a card with several faces "Front // Back". Arena
+    writes a split card (every half an instant or a sorcery) and a Room as
+    "Front /// Back", and any other such card by its front face alone.
+    """
+    if " // " not in name:
+        return name
+    faces = (type_line or "").split(" // ")
+    if len(faces) > 1 and all(
+        any(kind in face for kind in SPLIT_CARD_TYPES) for face in faces
+    ):
+        return name.replace(" // ", " /// ")
+    return name.split(" // ")[0]
+
+
+def card_line(entry):
+    """The line of a deck file for one entry of a deck.
+
+    The printing is written when the entry has a set code, with the
+    collector number when it has one too. DeckError is raised for an entry
+    that the file format cannot hold: one whose line parse_deck would not
+    read back as the same quantity, name and printing.
+    """
+    line = f"{entry.quantity} {entry.card_name}"
+    if entry.set_code:
+        line += f" ({entry.set_code})"
+        if entry.collector_number:
+            line += f" {entry.collector_number}"
+
+    read_back = None
+    if len(line) <= MAX_LINE_LENGTH and line == one_line(line):
+        match = CARD_LINE.match(line)
+        if match:
+            read_back = (
+                int(match.group("quantity")), match.group("name"),
+                match.group("set"), match.group("number"),
+            )
+    wanted = (
+        entry.quantity, entry.card_name,
+        entry.set_code or None, entry.collector_number or None,
+    )
+    if read_back != wanted or entry.quantity < 1:
+        raise DeckError(f"this entry cannot be written to a deck file: {entry!r}")
+    return line
+
+
+def serialize_deck(deck):
+    """The text of an MTG Arena deck file for a deck.
+
+    "About" with the deck's name comes first when the deck has a name, then
+    the sections Commander, Companion, Deck and Sideboard, each with one
+    line per entry in the order of the deck. Commander, Companion and
+    Sideboard are left out when they are empty. parse_deck reads the text
+    back into the same name, sections and entries.
+
+    DeckError is raised when the deck has no cards, or has an entry that the
+    file format cannot hold (see card_line).
+    """
+    if not any(True for _ in deck.entries()):
+        raise DeckError("the deck has no cards to export")
+
+    blocks = []
+    name = one_line(deck.name or "")
+    if name:
+        blocks.append([HEADINGS["about"], f"Name {name}"])
+    for section in SECTIONS:
+        entries = getattr(deck, section)
+        if entries or section == "mainboard":
+            blocks.append(
+                [HEADINGS[section]] + [card_line(entry) for entry in entries]
+            )
+    return "\n\n".join("\n".join(block) for block in blocks) + "\n"
+
+
+# --------------------------------------------------------------------------
+# Creating files
+# --------------------------------------------------------------------------
+
+def file_stem(name):
+    """A safe file name, without extension, made from a deck name."""
+    stem = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in str(name))
+    stem = " ".join(stem.split()).strip(" _-")[:MAX_STEM_LENGTH].rstrip(" _-")
+    if not stem:
+        stem = "deck"
+    if stem.upper() in WINDOWS_RESERVED:
+        stem = f"deck-{stem}"
+    return stem
+
+
+def write_new_file(path, text):
+    """Create a new text file. Returns the path of the file created.
+
+    An existing file is never opened for writing: when a file with this path
+    exists, "-2", "-3" and so on is added to the name until one is free. The
+    folder is created when it is missing. The only file that can be removed
+    here is the one this call created itself, when writing it fails halfway.
+    OSError is raised when the file cannot be created.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for number in range(1, MAX_NEW_FILE_ATTEMPTS + 1):
+        candidate = path
+        if number > 1:
+            candidate = path.with_name(f"{path.stem}-{number}{path.suffix}")
+        try:
+            handle = open(candidate, "x", encoding="utf-8")
+        except FileExistsError:
+            continue
+        try:
+            with handle:
+                handle.write(text)
+        except OSError:
+            # Only the file created just above, left half written.
+            candidate.unlink(missing_ok=True)
+            raise
+        return candidate
+    raise FileExistsError(
+        f"too many files are named like {path.name} in {path.parent}"
+    )
+
+
+def export_file_path(file_path, directory=None):
+    """The checked, absolute path asked for a deck file that is to be created.
+
+    The file name gets ".txt" added unless it ends in it. With a directory,
+    the file can only be created inside that directory: a relative path is
+    taken from the directory, and a path that leads outside it (through
+    "..", an absolute path or a link) is refused. Without one, the path is
+    taken as given by the user. File names that some systems cannot use, or
+    use for devices, are refused.
+    """
+    base = None
+    try:
+        path = Path(str(file_path).strip()).expanduser()
+        if path.suffix.lower() != ".txt":
+            path = path.with_name(path.name + ".txt")
+        name = path.name
+        if directory is None:
+            resolved = path.resolve()
+        else:
+            base = Path(directory).resolve()
+            resolved = (base / path).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise DeckError(f"not a usable file path: {file_path!r} ({exc})") from None
+
+    if (
+        any(ch in UNUSABLE_IN_FILE_NAMES or not ch.isprintable() for ch in name)
+        or name.split(".")[0].strip().upper() in WINDOWS_RESERVED
+    ):
+        raise DeckError(f"not a usable file name: {name!r}")
+    if base is not None and base not in resolved.parents:
+        raise DeckError(f"{file_path} is not inside the export folder {base}")
+    return resolved
+
+
+def export_deck(deck, file_path=None, directory=None):
+    """Write a deck to a new MTG Arena deck file. Returns the file's path.
+
+    The text is that of serialize_deck. file_path is the file to create;
+    without it the file is named after the deck. directory, when given, is
+    the only folder the file may be created in (see export_file_path).
+
+    A new file is always created and no existing file is ever replaced: when
+    the name is taken, "-2", "-3" and so on is added to it, so the path
+    returned can differ from the one asked for. DeckError is raised, and no
+    file is created, when the deck cannot be written or the path is not
+    allowed.
+    """
+    text = serialize_deck(deck)
+    if file_path is None:
+        file_path = file_stem(deck.name or "deck")
+    path = export_file_path(file_path, directory)
+    try:
+        return write_new_file(path, text)
+    except OSError as exc:
+        raise DeckError(f"cannot create the deck file {path}: {exc}") from exc

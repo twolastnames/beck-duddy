@@ -33,6 +33,26 @@ DECK = (
 )
 
 
+def create_database(path):
+    """Create a card database with the sample cards. Returns {name: card id}."""
+    db = sqlite3.connect(str(path))
+    db.executescript(test_decks.SCHEMA)
+    ids = {}
+    for name, type_line, copies in test_decks.CARDS:
+        card_id = db.execute(
+            "INSERT INTO descriptions (name, type) VALUES (?, ?)",
+            (name, type_line),
+        ).lastrowid
+        db.executemany(
+            "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
+            [(card_id, 70000 + card_id)] * copies,
+        )
+        ids[name] = card_id
+    db.commit()
+    db.close()
+    return ids
+
+
 class WorkingDeckTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -40,22 +60,7 @@ class WorkingDeckTest(unittest.TestCase):
         self.folder = Path(folder.name).resolve()
 
         database = self.folder / "knowledge.db"
-        db = sqlite3.connect(str(database))
-        db.executescript(test_decks.SCHEMA)
-        ids = {}
-        for name, type_line, copies in test_decks.CARDS:
-            card_id = db.execute(
-                "INSERT INTO descriptions (name, type) VALUES (?, ?)",
-                (name, type_line),
-            ).lastrowid
-            db.executemany(
-                "INSERT INTO printings (card_id, arena_id) VALUES (?, ?)",
-                [(card_id, 70000 + card_id)] * copies,
-            )
-            ids[name] = card_id
-        db.commit()
-        db.close()
-
+        ids = create_database(database)
         self.db = card_tools.open_database(database)
         self.addCleanup(self.db.close)
 
@@ -140,6 +145,7 @@ class WorkingDeckTest(unittest.TestCase):
         working.move_card(self.shock, 1, "mainboard", "sideboard")
         working.replace_card("Mystery Card", self.fire, 1, "mainboard")
         working.save_deck(self.folder / "saved")
+        working.export_deck(directory=self.folder / "exported")
 
         self.assertEqual(file_state(), before)
         self.assertEqual(working.original, original)
@@ -156,6 +162,7 @@ class WorkingDeckTest(unittest.TestCase):
         working = self.open_deck()
         working.add_card(self.elves, 1, "deck")
         working.add_card(self.fire, 1, "sideboard")
+        working.add_card(self.delver, 1, "sideboard")
         working.add_card(self.forest, 30, "mainboard")
         self.assertEqual(
             self.section(working, "mainboard"),
@@ -166,11 +173,13 @@ class WorkingDeckTest(unittest.TestCase):
                 (self.forest, 40, "Forest", None, None),
             ],
         )
+        # New entries get the names that MTG Arena deck files use.
         self.assertEqual(
             self.section(working, "sideboard"),
             [
                 (self.shock, 1, "Shock", "DOM", "141"),
-                (self.fire, 1, "Fire // Ice", None, None),
+                (self.fire, 1, "Fire /// Ice", None, None),
+                (self.delver, 1, "Delver of Secrets", None, None),
             ],
         )
 
@@ -297,7 +306,7 @@ class WorkingDeckTest(unittest.TestCase):
                 (self.elves, 4, "Llanowar Elves", "DOM", "168"),
                 (None, 1, "Mystery Card", "XYZ", "7"),
                 (self.forest, 10, "Forest", None, None),
-                (self.fire, 1, "Fire // Ice", None, None),
+                (self.fire, 1, "Fire /// Ice", None, None),
             ],
         )
         self.assertEqual(

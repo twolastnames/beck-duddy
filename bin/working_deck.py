@@ -14,8 +14,9 @@ same check the import uses. Cards that came with the imported deck stay in
 the working deck even when they are not owned or not identified, and can
 still be moved, removed or replaced.
 
-save_deck writes the working deck to a new JSON file. It never replaces an
-existing file. Nothing here talks to an AI model.
+save_deck writes the working deck to a new JSON file and export_deck writes
+it to a new MTG Arena deck file. Neither ever replaces an existing file.
+Nothing here talks to an AI model.
 """
 
 import copy
@@ -30,11 +31,6 @@ import decks
 SECTION_ALIASES = {"deck": "mainboard", "main": "mainboard", "side": "sideboard"}
 
 SAVE_VERSION = 1
-MAX_STEM_LENGTH = 80
-MAX_SAVE_ATTEMPTS = 1000
-WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
-    f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
-}
 
 
 class EditError(decks.DeckError):
@@ -88,7 +84,8 @@ def put_card(entries, row, quantity):
 
     The database does not say which printing the user owns, so the copies
     join the card's entry in the section: the one without printing
-    information when there is one, otherwise the card's first entry.
+    information when there is one, otherwise the card's first entry. A new
+    entry gets the name that MTG Arena deck files use for the card.
     """
     same = [entry for entry in entries if entry.card_id == row["id"]]
     plain = [
@@ -98,7 +95,8 @@ def put_card(entries, row, quantity):
     if same:
         (plain or same)[0].quantity += quantity
     else:
-        entries.append(decks.DeckCard(row["id"], quantity, row["name"]))
+        name = decks.arena_name(row["name"], row["type"])
+        entries.append(decks.DeckCard(row["id"], quantity, name))
 
 
 def take(entries, card, quantity, section):
@@ -170,17 +168,6 @@ def overused(db, deck):
         for issue in decks.check_ownership(db, deck)
         if issue.kind == "unowned"
     }
-
-
-def file_stem(name):
-    """A safe file name, without extension, made from a deck name."""
-    stem = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in str(name))
-    stem = " ".join(stem.split()).strip(" _-")[:MAX_STEM_LENGTH].rstrip(" _-")
-    if not stem:
-        stem = "deck"
-    if stem.upper() in WINDOWS_RESERVED:
-        stem = f"deck-{stem}"
-    return stem
 
 
 # --------------------------------------------------------------------------
@@ -339,7 +326,7 @@ class WorkingDeck:
             setattr(self._deck, section, getattr(draft, section))
 
     # ----------------------------------------------------------------------
-    # Saving
+    # Saving and exporting
     # ----------------------------------------------------------------------
 
     def save_deck(self, directory, name=None):
@@ -349,37 +336,28 @@ class WorkingDeck:
         named after name, or else after the deck. An existing file is never
         replaced: when the name is taken, "-2", "-3" and so on is added.
         """
-        stem = file_stem(name or self._deck.name or "deck")
+        stem = decks.file_stem(name or self._deck.name or "deck")
         text = json.dumps(
             {"version": SAVE_VERSION, **dataclasses.asdict(self._deck)},
             ensure_ascii=False, indent=1,
         ) + "\n"
-
         try:
-            folder = Path(directory).resolve()
-            folder.mkdir(parents=True, exist_ok=True)
-            for number in range(1, MAX_SAVE_ATTEMPTS + 1):
-                suffix = "" if number == 1 else f"-{number}"
-                path = folder / f"{stem}{suffix}.json"
-                try:
-                    handle = open(path, "x", encoding="utf-8")
-                except FileExistsError:
-                    continue
-                try:
-                    with handle:
-                        handle.write(text)
-                except OSError:
-                    # Only the file created just above, left half written.
-                    path.unlink(missing_ok=True)
-                    raise
-                return path
+            return decks.write_new_file(
+                Path(directory).resolve() / f"{stem}.json", text
+            )
         except OSError as exc:
             raise decks.DeckError(
                 f"cannot save the deck in {directory}: {exc}"
             ) from exc
-        raise decks.DeckError(
-            f"too many saved decks are named {stem} in {directory}"
-        )
+
+    def export_deck(self, file_path=None, directory=None):
+        """Write the working deck to a new MTG Arena deck file. Returns its path.
+
+        The arguments are those of decks.export_deck, which does the work: a
+        new .txt file is always created, in directory only when one is
+        given, and no existing file is ever replaced.
+        """
+        return decks.export_deck(self._deck, file_path, directory)
 
 
 def import_working_deck(db, file_path, directory=None, deck_format=None):
