@@ -1,4 +1,4 @@
-"""Tests for the read-only deck tools of the chat (bin/deck_tools.py, bin/chat).
+"""Tests for the deck tools of the chat (bin/deck_tools.py, bin/chat).
 
 The chat is driven by a scripted stand-in for the model; no AI is called.
 
@@ -11,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -38,8 +39,8 @@ def load_chat():
 chat = load_chat()
 
 # Owned in the sample cards: 4 Llanowar Elves, 2 Shock, 1 Forest (basic land),
-# 1 Fire // Ice, 1 Delver of Secrets, 1 Lurrus, no Lost Relic; Mystery Card
-# is not in the database.
+# 1 Fire // Ice, 1 Delver of Secrets, 1 Lurrus, 1 Atraxa, no Lost Relic;
+# Mystery Card is not in the database.
 DECK = (
     "About\nName Test Deck\n\n"
     "Companion\n"
@@ -104,10 +105,21 @@ class DeckToolsTest(unittest.TestCase):
         self.db = card_tools.open_database(database)
         self.addCleanup(self.db.close)
 
+        self.elves = self.ids["Llanowar Elves"]
+        self.shock = self.ids["Shock"]
+        self.forest = self.ids["Forest"]
+        self.fire = self.ids["Fire // Ice"]
+        self.delver = self.ids["Delver of Secrets // Insectile Aberration"]
+        self.lurrus = self.ids["Lurrus of the Dream-Den"]
+        self.atraxa = self.ids["Atraxa, Praetors' Voice"]
+        self.relic = self.ids["Lost Relic"]
+
         self.decks = self.folder / "decks"
         self.decks.mkdir()
+        self.saved = self.decks / "saved"
         self.source = self.write(DECK)
         self.session = deck_tools.DeckSession(self.db, self.decks)
+        self.prompts = []
 
     # ----------------------------------------------------------------------
 
@@ -120,6 +132,16 @@ class DeckToolsTest(unittest.TestCase):
     def call(self, name, arguments=None):
         return self.session.call_tool(name, {} if arguments is None else arguments)
 
+    def refused(self, name, arguments, text):
+        """The call is refused with this text and leaves the deck as it was."""
+        before = self.call("get_current_deck")
+        revision = self.session.revision
+        result = self.call(name, arguments)
+        self.assertIn(text, result.get("error", ""))
+        self.assertNotIn("done", result)
+        self.assertEqual(self.call("get_current_deck"), before)
+        self.assertEqual(self.session.revision, revision)
+
     def source_state(self):
         return self.source.read_bytes(), self.source.stat().st_mtime_ns
 
@@ -127,11 +149,16 @@ class DeckToolsTest(unittest.TestCase):
     def kinds(result):
         return [issue["kind"] for issue in result["issues"]]
 
+    @staticmethod
+    def cards(result, section):
+        return [(e["name"], e["quantity"]) for e in result["sections"][section]]
+
     def run_chat(self, model, lines):
         """Run the chat with these lines typed in. Returns (output, errors)."""
         typed = iter(lines)
 
         def fake_input(prompt=""):
+            self.prompts.append(prompt)
             try:
                 return next(typed)
             except StopIteration:
@@ -144,7 +171,7 @@ class DeckToolsTest(unittest.TestCase):
         return out.getvalue(), err.getvalue()
 
     # ----------------------------------------------------------------------
-    # The tools
+    # Importing and looking
     # ----------------------------------------------------------------------
 
     def test_tools_offered_to_the_model(self):
@@ -155,6 +182,8 @@ class DeckToolsTest(unittest.TestCase):
                 "search_cards", "search_relationships", "get_card_details",
                 "get_collection",
                 "import_deck", "get_current_deck", "get_deck_summary",
+                "add_card", "remove_card", "move_card", "replace_card",
+                "save_deck",
             ],
         )
 
@@ -170,7 +199,7 @@ class DeckToolsTest(unittest.TestCase):
         self.assertEqual(
             result["sections"]["mainboard"][0],
             {
-                "card_id": self.ids["Llanowar Elves"],
+                "card_id": self.elves,
                 "name": "Llanowar Elves",
                 "quantity": 4,
                 "set_code": "DOM",
@@ -191,7 +220,7 @@ class DeckToolsTest(unittest.TestCase):
             },
         )
         self.assertEqual(
-            [(e["name"], e["quantity"]) for e in result["sections"]["sideboard"]],
+            self.cards(result, "sideboard"),
             [("Lurrus of the Dream-Den", 1), ("Delver of Secrets", 1)],
         )
         self.assertEqual(
@@ -308,7 +337,7 @@ class DeckToolsTest(unittest.TestCase):
                     "error", self.session.call_tool("import_deck", arguments)
                 )
         self.assertIn("error", self.call("get_current_deck", {"section": "x"}))
-        for name in ("add_card", "export_deck", "save_deck", "delete_file"):
+        for name in ("export_deck", "delete_file", "run_sql"):
             with self.subTest(tool=name):
                 self.assertEqual(
                     self.call(name), {"error": f"unknown tool: {name}"}
@@ -319,7 +348,7 @@ class DeckToolsTest(unittest.TestCase):
 
     def test_card_tools_still_work(self):
         result = self.call("get_card_details", {"name": "Shock"})
-        self.assertEqual(result["cards"][0]["id"], self.ids["Shock"])
+        self.assertEqual(result["cards"][0]["id"], self.shock)
         self.assertEqual(result["cards"][0]["owned"], 2)
 
     def test_user_can_import_from_anywhere(self):
@@ -335,6 +364,244 @@ class DeckToolsTest(unittest.TestCase):
             working.get_current_deck().source,
             str(self.decks / "only-in-the-deck-folder.txt"),
         )
+
+    # ----------------------------------------------------------------------
+    # Changing the deck
+    # ----------------------------------------------------------------------
+
+    def test_changes_need_a_deck(self):
+        card = {"card_id": self.elves, "quantity": 1, "section": "mainboard"}
+        for name, arguments in (
+            ("add_card", card),
+            ("remove_card", card),
+            ("save_deck", {}),
+        ):
+            with self.subTest(tool=name):
+                self.assertIn(
+                    "no deck is loaded", self.call(name, arguments)["error"]
+                )
+        self.assertFalse(self.saved.exists())
+
+    def test_add_card(self):
+        self.call("import_deck", {"file_path": "deck.txt"})
+        self.assertEqual(
+            self.call(
+                "add_card",
+                {"card_id": self.atraxa, "quantity": 1, "section": "commander"},
+            ),
+            {
+                "done": "added 1 x Atraxa, Praetors' Voice to the commander",
+                "cards_per_section": {
+                    "commander": 1, "companion": 1, "mainboard": 21,
+                    "sideboard": 2,
+                },
+            },
+        )
+        # Basic lands have no limit; "2" and "deck" are understood.
+        result = self.call(
+            "add_card", {"card_id": self.forest, "quantity": "2", "section": "deck"}
+        )
+        self.assertEqual(result["done"], "added 2 x Forest to the mainboard")
+        self.assertEqual(result["cards_per_section"]["mainboard"], 23)
+        self.assertEqual(
+            self.cards(self.call("get_current_deck"), "commander"),
+            [("Atraxa, Praetors' Voice", 1)],
+        )
+
+        def card(card_id, quantity=1, section="sideboard", **more):
+            return {
+                "card_id": card_id, "quantity": quantity, "section": section,
+                **more,
+            }
+
+        for arguments, text in (
+            # All 4 Llanowar Elves owned are in the deck already.
+            (card(self.elves), "you own only 4"),
+            # The imported deck already uses more Shocks than are owned.
+            (card(self.shock), "you own only 2"),
+            (card(self.relic), "you own no copies"),
+            (card(9999), "no card with id 9999"),
+            (card(self.fire, section="graveyard"), "unknown deck section"),
+            (card(self.forest, 0), "at least 1"),
+            (card(self.forest, -2), "at least 1"),
+            (card(self.forest, 1.5), "quantity must be a whole number"),
+            (card(self.forest, True), "quantity must be a whole number"),
+            (card("Shock"), "card_id must be a whole number"),
+            ({"card_id": self.forest, "section": "mainboard"}, "missing argument"),
+            (card(self.forest, force=True), "unknown argument"),
+        ):
+            with self.subTest(arguments=arguments):
+                self.refused("add_card", arguments, text)
+
+    def test_remove_move_and_replace_card(self):
+        before = self.source_state()
+        self.call("import_deck", {"file_path": "deck.txt"})
+
+        result = self.call(
+            "remove_card",
+            {"card_id": self.shock, "quantity": 2, "section": "mainboard"},
+        )
+        self.assertEqual(result["done"], "removed 2 x Shock from the mainboard")
+        self.assertEqual(result["cards_per_section"]["mainboard"], 19)
+
+        result = self.call(
+            "move_card",
+            {
+                "card_id": self.delver, "quantity": 1,
+                "from_section": "sideboard", "to_section": "mainboard",
+            },
+        )
+        self.assertEqual(
+            result["done"],
+            "moved 1 x Delver of Secrets // Insectile Aberration "
+            "from the sideboard to the mainboard",
+        )
+        self.assertEqual(
+            result["cards_per_section"],
+            {"commander": 0, "companion": 1, "mainboard": 20, "sideboard": 1},
+        )
+
+        result = self.call(
+            "replace_card",
+            {
+                "card_name": "Mystery Card", "replacement_card_id": self.atraxa,
+                "quantity": 1, "section": "mainboard",
+            },
+        )
+        self.assertEqual(
+            result["done"],
+            "replaced 1 x Mystery Card with Atraxa, Praetors' Voice "
+            "in the mainboard",
+        )
+        result = self.call(
+            "replace_card",
+            {
+                "card_id": self.relic, "replacement_card_id": self.shock,
+                "quantity": 1, "section": "mainboard",
+            },
+        )
+        self.assertEqual(
+            result["done"], "replaced 1 x Lost Relic with Shock in the mainboard"
+        )
+        self.assertEqual(result["cards_per_section"]["mainboard"], 20)
+
+        deck = self.call("get_current_deck")
+        self.assertEqual(
+            self.cards(deck, "mainboard"),
+            [
+                ("Llanowar Elves", 4), ("Shock", 2), ("Fire /// Ice", 1),
+                ("Mystery Card", 1), ("Forest", 10), ("Delver of Secrets", 1),
+                ("Atraxa, Praetors' Voice", 1),
+            ],
+        )
+        self.assertEqual(
+            self.cards(deck, "sideboard"), [("Lurrus of the Dream-Den", 1)]
+        )
+        # The Shocks and the Lost Relic are no longer beyond the copies owned.
+        self.assertEqual(
+            [(i["kind"], i["card_name"], i["quantity"]) for i in deck["issues"]],
+            [("unknown", "Mystery Card", 1)],
+        )
+        summary = self.call("get_deck_summary")
+        self.assertEqual(summary["sections"]["mainboard"]["cards"], 20)
+        self.assertEqual(summary["sections"]["sideboard"]["cards"], 1)
+
+        def move(card_id, source, destination):
+            return {
+                "card_id": card_id, "quantity": 1,
+                "from_section": source, "to_section": destination,
+            }
+
+        def replace(card_id, replacement):
+            return {
+                "card_id": card_id, "replacement_card_id": replacement,
+                "quantity": 1, "section": "mainboard",
+            }
+
+        main = {"quantity": 1, "section": "mainboard"}
+        for name, arguments, text in (
+            ("remove_card", {**main, "card_id": self.shock, "quantity": 5},
+             "only 2 there"),
+            ("remove_card", {**main, "card_id": self.relic}, "it is not there"),
+            ("remove_card", main, "give the card_id"),
+            # A name only refers to an entry that has no card id.
+            ("remove_card", {**main, "card_name": "Shock"}, "use the card id"),
+            # A companion in the mainboard as well would be a second copy.
+            ("move_card", move(self.lurrus, "sideboard", "mainboard"),
+             "you own only 1"),
+            ("move_card", move(self.elves, "mainboard", "mainboard"),
+             "already in the mainboard"),
+            ("move_card", move(self.elves, "mainboard", "library"),
+             "unknown deck section"),
+            ("replace_card", replace(self.elves, self.relic), "you own no copies"),
+            ("replace_card", replace(self.elves, self.elves), "the same card"),
+            # The only Delver of Secrets owned is in the deck already.
+            ("replace_card", replace(self.fire, self.delver), "you own only 1"),
+            ("replace_card", replace(self.elves, 9999), "no card with id 9999"),
+        ):
+            with self.subTest(tool=name, arguments=arguments):
+                self.refused(name, arguments, text)
+        self.assertEqual(self.source_state(), before)
+
+    def test_save_deck(self):
+        before = self.source_state()
+        self.call("import_deck", {"file_path": "deck.txt"})
+        self.assertFalse(self.session.has_unsaved_changes())
+        self.call(
+            "add_card",
+            {"card_id": self.atraxa, "quantity": 1, "section": "commander"},
+        )
+        self.assertTrue(self.session.has_unsaved_changes())
+
+        result = self.call("save_deck")
+        self.assertEqual(result["done"], "saved a working copy of the deck")
+        self.assertEqual(result["file"], str(self.saved / "Test Deck.json"))
+        self.assertIn("note", result)
+        self.assertFalse(self.session.has_unsaved_changes())
+        first = (self.saved / "Test Deck.json").read_bytes()
+        data = json.loads(first.decode("utf-8"))
+        self.assertEqual(data["name"], "Test Deck")
+        self.assertEqual(data["commander"][0]["card_id"], self.atraxa)
+        self.assertEqual(data["mainboard"][3]["card_name"], "Mystery Card")
+
+        # A new file every time, always inside the folder for saved copies.
+        self.assertEqual(
+            self.call("save_deck", {"name": "../../escape"})["file"],
+            str(self.saved / "escape.json"),
+        )
+        self.assertEqual(
+            self.call("save_deck")["file"], str(self.saved / "Test Deck-2.json")
+        )
+        self.assertIn("name must be text", self.call("save_deck", {"name": 5})["error"])
+        self.assertEqual(
+            sorted(os.listdir(self.saved)),
+            ["Test Deck-2.json", "Test Deck.json", "escape.json"],
+        )
+        self.assertEqual((self.saved / "Test Deck.json").read_bytes(), first)
+        self.assertFalse((self.folder / "escape.json").exists())
+        self.assertEqual(self.session.deck_files(), ["deck.txt"])
+        self.assertEqual(self.source_state(), before)
+
+    def test_import_does_not_discard_unsaved_changes(self):
+        remove = {"card_id": self.shock, "quantity": 1, "section": "mainboard"}
+        first = self.call("import_deck", {"file_path": "deck.txt"})
+        self.call("remove_card", remove)
+        changed = self.call("get_current_deck")
+
+        result = self.call("import_deck", {"file_path": "deck.txt"})
+        self.assertIn("discard_changes", result["error"])
+        self.assertEqual(self.call("get_current_deck"), changed)
+
+        result = self.call(
+            "import_deck", {"file_path": "deck.txt", "discard_changes": True}
+        )
+        self.assertEqual(result, first)
+        self.assertFalse(self.session.has_unsaved_changes())
+
+        # After saving, nothing would be lost.
+        self.call("remove_card", remove)
+        self.call("save_deck")
+        self.assertEqual(self.call("import_deck", {"file_path": "deck.txt"}), first)
 
     # ----------------------------------------------------------------------
     # The chat
@@ -369,6 +636,61 @@ class DeckToolsTest(unittest.TestCase):
         self.assertEqual(results[2], results[0])
         self.assertEqual(model.tools, deck_tools.TOOL_SCHEMAS)
         self.assertEqual((usage["in"], usage["out"]), (30, 15))
+        self.assertEqual(self.source_state(), before)
+
+    def test_model_changes_and_saves_the_deck(self):
+        before = self.source_state()
+        model = FakeModel([
+            reply(calls=[("import_deck", {"file_path": "deck.txt"})]),
+            reply(calls=[
+                ("remove_card",
+                 {"card_id": self.shock, "quantity": 1, "section": "mainboard"}),
+                ("add_card",
+                 {"card_id": self.relic, "quantity": 1, "section": "sideboard"}),
+                ("move_card",
+                 {"card_id": self.delver, "quantity": 1,
+                  "from_section": "sideboard", "to_section": "mainboard"}),
+            ]),
+            reply(calls=[("save_deck", {}), ("get_current_deck", {})]),
+            reply("Two changes were made and one was refused."),
+        ])
+        messages = [
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": "Import deck.txt and tidy it up."},
+        ]
+        usage = chat.new_usage()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            text = chat.answer(model, "test-model", messages, self.session, (usage,))
+
+        self.assertEqual(text, "Two changes were made and one was refused.")
+        results = [
+            json.loads(message["content"])
+            for message in messages if message["role"] == "tool"
+        ]
+        saved = str(self.saved / "Test Deck.json")
+        self.assertEqual(results[1]["done"], "removed 1 x Shock from the mainboard")
+        self.assertIn("you own no copies", results[2]["error"])
+        self.assertNotIn("done", results[2])
+        self.assertEqual(
+            results[3]["cards_per_section"],
+            {"commander": 0, "companion": 1, "mainboard": 21, "sideboard": 1},
+        )
+        self.assertEqual(results[4]["file"], saved)
+        self.assertEqual(
+            self.cards(results[5], "sideboard"), [("Lurrus of the Dream-Den", 1)]
+        )
+        self.assertEqual(self.kinds(results[5]), ["unknown", "unowned"])
+
+        # The application shows the user what was and was not done.
+        shown = err.getvalue()
+        self.assertIn("    done: removed 1 x Shock from the mainboard", shown)
+        self.assertIn("    error: Lost Relic cannot be added", shown)
+        self.assertIn(f"    file: {saved}", shown)
+
+        self.assertEqual(self.session.revision, 3)
+        self.assertFalse(self.session.has_unsaved_changes())
+        self.assertEqual((usage["in"], usage["out"]), (40, 20))
         self.assertEqual(self.source_state(), before)
 
     def test_chat_commands(self):
@@ -415,6 +737,95 @@ class DeckToolsTest(unittest.TestCase):
             ],
         )
         self.assertEqual(outside.read_bytes(), content)
+
+    def test_chat_with_changes(self):
+        before = self.source_state()
+
+        def remove(card_id):
+            return reply(calls=[(
+                "remove_card",
+                {"card_id": card_id, "quantity": 1, "section": "mainboard"},
+            )])
+
+        model = FakeModel([
+            remove(self.shock),
+            RuntimeError("no connection"),
+            reply("One Shock was removed."),
+            remove(self.forest),
+            reply("One Forest was removed."),
+        ])
+        out, err = self.run_chat(model, [
+            f"/import {self.source}",
+            "Remove a Shock.",
+            "What happened?",
+            f"/import {self.source}",
+            "n",
+            "/save",
+            "/save My Copy",
+            f"/import {self.source}",
+            "Remove a Forest.",
+            "/quit",
+            "n",
+            "/quit",
+            "y",
+        ])
+
+        # The change made before the request failed is kept and reported.
+        self.assertIn("    done: removed 1 x Shock from the mainboard", err)
+        self.assertIn("the AI request failed: no connection", err)
+        self.assertIn("the working deck was changed", err)
+        self.assertEqual(
+            model.requests[2],
+            [
+                {"role": "system", "content": "system prompt"},
+                {
+                    "role": "user",
+                    "content": f"{chat.IMPORT_NOTE}\n\n{chat.CHANGED_NOTE}"
+                    "\n\nWhat happened?",
+                },
+            ],
+        )
+        self.assertIn("One Shock was removed.", out)
+
+        # Unsaved changes are not replaced or left without asking.
+        self.assertEqual(
+            [prompt for prompt in self.prompts if "[y/N]" in prompt],
+            [
+                f"{chat.UNSAVED} Replace it anyway? [y/N] ",
+                f"{chat.UNSAVED} Leave anyway? [y/N] ",
+                f"{chat.UNSAVED} Leave anyway? [y/N] ",
+            ],
+        )
+        self.assertIn("Import cancelled.", out)
+        self.assertIn(
+            f"Saved a working copy to {self.saved / 'Test Deck.json'}", out
+        )
+        self.assertIn(f"Saved a working copy to {self.saved / 'My Copy.json'}", out)
+        self.assertEqual(
+            sorted(os.listdir(self.saved)), ["My Copy.json", "Test Deck.json"]
+        )
+        data = json.loads(
+            (self.saved / "Test Deck.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            (data["mainboard"][1]["card_name"], data["mainboard"][1]["quantity"]),
+            ("Shock", 2),
+        )
+
+        # The second import replaced the deck; then one Forest was removed.
+        self.assertEqual(
+            model.requests[3][-1]["content"],
+            f"{chat.IMPORT_NOTE}\n\nRemove a Forest.",
+        )
+        self.assertEqual(model.replies, [])
+        self.assertEqual(
+            self.cards(self.call("get_current_deck"), "mainboard"),
+            [
+                ("Llanowar Elves", 4), ("Shock", 3), ("Fire /// Ice", 1),
+                ("Mystery Card", 2), ("Lost Relic", 1), ("Forest", 9),
+            ],
+        )
+        self.assertEqual(self.source_state(), before)
 
     def test_failed_request_does_not_stop_the_chat(self):
         model = FakeModel([RuntimeError("no connection"), reply("Here it is.")])

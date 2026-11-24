@@ -6,11 +6,13 @@ the cards in the knowledge database (built by bin/construct_knowledge and
 classified by bin/classify_cards) and looks them up through the tools in
 card_tools.py; it cannot change the database.
 
-The assistant can also look at a deck. An MTG Arena deck file is imported
-into a working deck in memory, which the assistant reads through the tools
-in deck_tools.py. Deck files are only read, never changed. The assistant
-can only read deck files (.txt) from the deck folder (--decks-dir, default:
-decks); the /import command reads a file from anywhere.
+The assistant can also work on a deck. An MTG Arena deck file is imported
+into a working deck in memory, which the assistant inspects and changes
+through the tools in deck_tools.py. Deck files are only read, never changed.
+The assistant can only read deck files (.txt) from the deck folder
+(--decks-dir, default: decks); the /import command reads a file from
+anywhere. Saved working copies are new files in "saved" inside the deck
+folder.
 
 The model is called through LiteLLM:
   CHAT_MODEL           model name (or use --model), for example
@@ -22,6 +24,7 @@ The model must support tool calling.
 In the chat:
   /import PATH   import an MTG Arena deck file as the working deck
   /deck          show the working deck
+  /save [NAME]   save a working copy of the deck to a new file
   /reset         forget the conversation so far (the working deck is kept)
   /quit          leave
 
@@ -50,8 +53,11 @@ MAX_TOOL_ROUNDS = 10
 COMMANDS = """\
   /import PATH   import an MTG Arena deck file as the working deck
   /deck          show the working deck
+  /save [NAME]   save a working copy of the deck to a new file
   /reset         forget the conversation so far (the working deck is kept)
   /quit          leave"""
+
+UNSAVED = "The working deck has changes that were not saved."
 
 # Notes from the application to the model, sent with the user's next question.
 IMPORT_NOTE = (
@@ -63,12 +69,18 @@ DECK_NOTE = (
     "[Note from the application, not written by the user: a working deck is "
     "loaded from earlier in this session; call get_current_deck to see it.]"
 )
+CHANGED_NOTE = (
+    "[Note from the application, not written by the user: an earlier request "
+    "stopped after it had already changed or replaced the working deck, and "
+    "that part of the conversation was dropped. Call get_current_deck to see "
+    "the deck as it is now before you change it further.]"
+)
 
 SYSTEM_PROMPT = """\
 You are an experienced Magic: The Gathering deck-building partner. The user \
 is exploring their personal card collection with you in a terminal chat: \
 finding cards, discovering synergies, discussing strategies and archetypes, \
-and looking at their decks. You know the rules, mechanics and terminology \
+and working on their decks. You know the rules, mechanics and terminology \
 of the game well.
 
 What you know about the user's cards
@@ -145,12 +157,37 @@ so not in the collection, or a name that was not recognized), ambiguous \
 (the name matches several cards) and unowned (the deck uses more copies \
 than the user owns). Report them with their quantities after an import and \
 when the user asks which cards they do not own, together with any lines of \
-the file that were left out.
+the file that were left out. Never remove or replace them on your own \
+initiative: what to do with them is the user's decision.
 
-For now you can only look at the working deck: you cannot change it, save \
-it or export it, and the imported file is never modified. If the user asks \
-for a change, you can discuss it and suggest cards they own, but say \
-plainly that you cannot apply it, and never say that a change was made.
+Changing the deck
+add_card, remove_card, move_card and replace_card change the working deck, \
+and only the working deck: the imported file is never modified. Look at the \
+deck with get_current_deck before you change it, so that you use the right \
+card ids, sections and quantities. Cards are referred to by card_id; only a \
+deck entry without a card_id is referred to by its name.
+
+Only cards the user owns can go into the deck, and no more copies than they \
+own, counting the copies already in the deck (basic lands have no limit). \
+The tools enforce this and refuse anything else, so check a card's "owned" \
+count before you propose it as an addition or a replacement, and do not \
+suggest buying or crafting cards.
+
+Make a small change that the user asked for specifically straight away. For \
+anything larger, or anything that is your own idea, first say what you \
+would change and why, and wait for the user to agree. After making changes, \
+say which ones were made and which were refused, going by the tool results: \
+a change happened only if its result has "done", and an "error" means it \
+did not happen and the deck is as it was. To show the updated deck, call \
+get_current_deck again rather than working it out yourself.
+
+Changes exist only in memory. save_deck writes a working copy to a new file \
+in the application's own format; say that the deck was saved only when the \
+result has "file", and give the user that path. Importing another deck \
+discards changes that were not saved: import_deck refuses to do that unless \
+discard_changes is true, which you set only after the user agreed. You \
+cannot export the deck to an MTG Arena file yet; if the user asks, say so \
+plainly.
 
 A deck file does not record the deck's format (Standard, Brawl and so on). \
 Do not assume one: when it matters for your advice, for example for deck \
@@ -260,13 +297,22 @@ def usage_text(total):
 
 
 def run_tool_call(session, name, raw_arguments):
-    """Run one tool call requested by the model and return its result."""
+    """Run one tool call requested by the model and return its result.
+
+    The call is shown to the user, and so is what the application did with
+    it: an error, a change that was made, a file that was created.
+    """
     print(f"  [{name} {raw_arguments}]", file=sys.stderr)
     try:
         arguments = json.loads(raw_arguments)
     except json.JSONDecodeError as exc:
-        return {"error": f"the arguments are not valid JSON: {exc}"}
-    return session.call_tool(name, arguments)
+        result = {"error": f"the arguments are not valid JSON: {exc}"}
+    else:
+        result = session.call_tool(name, arguments)
+    for key in ("error", "done", "file"):
+        if key in result:
+            print(f"    {key}: {result[key]}", file=sys.stderr)
+    return result
 
 
 def answer(litellm, model, messages, session, totals):
@@ -318,15 +364,24 @@ def answer(litellm, model, messages, session, totals):
             })
 
     return (
-        f"(I stopped after {MAX_TOOL_ROUNDS} rounds of database lookups "
-        "without finishing. Say \"continue\" to let me carry on with what I "
-        "found, or ask a narrower question.)"
+        f"(I stopped after {MAX_TOOL_ROUNDS} rounds of tool calls without "
+        "finishing. Changes already made to the working deck are kept. Say "
+        "\"continue\" to let me carry on, or ask a narrower question.)"
     )
 
 
 # --------------------------------------------------------------------------
 # Commands typed by the user
 # --------------------------------------------------------------------------
+
+def confirm(question):
+    """Ask the user a yes/no question; anything but yes is no."""
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
 
 def print_deck(deck, issues, entries=True):
     """Show a deck: its sections, their entries when asked, and its issues."""
@@ -360,6 +415,11 @@ def import_command(session, argument):
             for name in files:
                 print(f"  {name}")
         return False
+    if session.has_unsaved_changes() and not confirm(
+        f"{UNSAVED} Replace it anyway?"
+    ):
+        print("Import cancelled.")
+        return False
     working = session.import_file(path, restricted=False)
     deck = working.get_current_deck()
     print(f"Imported {deck.source} (the file is only read, never changed)")
@@ -367,46 +427,63 @@ def import_command(session, argument):
     return True
 
 
-def run_command(line, session, messages, note):
+def run_command(line, session, messages, notes):
     """Run a /command typed by the user.
 
-    Returns the note from the application that goes to the model with the
-    user's next question, or None.
+    notes are the notes from the application that go to the model with the
+    user's next question; the command can change them.
     """
     command, _, argument = line.partition(" ")
     command = command.lower()
     try:
         if command == "/reset":
             del messages[1:]
+            notes.clear()
             if session.working is None:
                 print("Conversation cleared.")
-                return None
-            print("Conversation cleared. The working deck is kept.")
-            return DECK_NOTE
-        if command == "/import":
-            return IMPORT_NOTE if import_command(session, argument) else note
-        if command == "/deck":
+            else:
+                notes.append(DECK_NOTE)
+                print("Conversation cleared. The working deck is kept.")
+        elif command == "/import":
+            if import_command(session, argument):
+                notes[:] = [IMPORT_NOTE]
+        elif command == "/deck":
             working = session.deck()
             print_deck(working.get_current_deck(), deck_tools.deck_issues(working))
+        elif command == "/save":
+            path = session.save(argument.strip().strip("\"'") or None)
+            print(f"Saved a working copy to {path}")
         else:
             print(f"Unknown command: {command}")
             print(COMMANDS)
     except decks.DeckError as exc:
         print(f"error: {exc}", file=sys.stderr)
-    return note
 
 
 # --------------------------------------------------------------------------
 # The conversation
 # --------------------------------------------------------------------------
 
+def after_dropped_turn(session, revision, notes):
+    """When a dropped question had changed the deck, tell the user and the model."""
+    if session.revision != revision:
+        if CHANGED_NOTE not in notes:
+            notes.append(CHANGED_NOTE)
+        print(
+            "note: the working deck was changed before that request stopped, "
+            "and the changes are kept; /deck shows the deck as it is now.",
+            file=sys.stderr,
+        )
+
+
 def chat(litellm, model, session, system_prompt):
     messages = [{"role": "system", "content": system_prompt}]
     usage = new_usage()
-    note = None  # from the application to the model, with the next question
+    notes = []  # from the application to the model, with the next question
     print("Ask about your Magic collection and your decks. Commands:")
     print(COMMANDS)
-    print(f"Deck folder: {session.decks_dir}")
+    print(f"Deck folder:  {session.decks_dir}")
+    print(f"Saved copies: {session.saved_dir}")
 
     while True:
         try:
@@ -417,14 +494,20 @@ def chat(litellm, model, session, system_prompt):
         if not question:
             continue
         if question.lower() in ("/quit", "/exit", "quit", "exit"):
+            if session.has_unsaved_changes() and not confirm(
+                f"{UNSAVED} Leave anyway?"
+            ):
+                continue
             break
         if question.startswith("/"):
-            note = run_command(question, session, messages, note)
+            run_command(question, session, messages, notes)
             continue
 
         checkpoint = len(messages)
-        content = f"{note}\n\n{question}" if note else question
-        messages.append({"role": "user", "content": content})
+        revision = session.revision
+        messages.append(
+            {"role": "user", "content": "\n\n".join(notes + [question])}
+        )
         turn = new_usage()
         try:
             reply = answer(litellm, model, messages, session, (turn, usage))
@@ -436,11 +519,13 @@ def chat(litellm, model, session, system_prompt):
                 "you can ask it again.",
                 file=sys.stderr,
             )
+            after_dropped_turn(session, revision, notes)
         except KeyboardInterrupt:
             del messages[checkpoint:]
             print("\n(cancelled; that question was dropped from the conversation)")
+            after_dropped_turn(session, revision, notes)
         else:
-            note = None
+            notes.clear()
             print(f"\n{reply}")
 
         if turn["in"] or turn["out"]:
@@ -477,8 +562,8 @@ def parse_args():
     )
     parser.add_argument(
         "--decks-dir", default="decks",
-        help="folder the assistant may read MTG Arena deck files (.txt) from "
-        "(default: %(default)s)",
+        help="folder the assistant may read MTG Arena deck files (.txt) from; "
+        "saved working copies go to its \"saved\" folder (default: %(default)s)",
     )
     return parser.parse_args()
 

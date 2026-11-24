@@ -1,14 +1,19 @@
-"""The deck tools of the chat assistant, and the deck they look at.
+"""The deck tools of the chat assistant, and the deck they work on.
 
 A DeckSession belongs to one chat. It holds the working deck: the deck file
-that was imported last, as a working_deck.WorkingDeck, and the deck folder,
-which is the only folder the assistant can read deck files from.
+that was imported last, as a working_deck.WorkingDeck, which keeps the
+imported deck and a separate copy in memory that the tools change. It also
+knows the folders that may be used:
 
-The tools offered to the model only look: import_deck reads a deck file,
-get_current_deck returns the working deck and get_deck_summary its counts.
-Deck files are only ever read (see decks.import_deck), and no tool here
-changes the working deck or writes a file. Problems are returned to the
-model as {"error": message}.
+  decks_dir  the only folder the assistant can read deck files from
+  saved_dir  where saved working copies are created ("saved" inside it)
+
+The tools offered to the model are narrow: each checks its arguments and
+calls working_deck.py, which enforces the rules (only cards the user owns,
+no more copies than owned). Deck files are only ever read (see
+decks.import_deck); changes are made to the working deck in memory, and
+save_deck only ever creates a new file. Problems are returned to the model
+as {"error": message}.
 
 DeckSession.call_tool runs any tool of the chat: the deck tools here and,
 for every other name, the card tools of card_tools.py. Nothing in this
@@ -36,30 +41,50 @@ NO_DECK = (
     "no deck is loaded: import a deck file with import_deck, or ask the user "
     "to type /import followed by the path of the file"
 )
+UNSAVED_CHANGES = (
+    "the working deck has changes that were not saved, and importing a deck "
+    "would discard them: save the deck with save_deck first, or ask the user "
+    "and then import with discard_changes set to true"
+)
+SAVED_NOTE = (
+    "This is a working copy in the application's own format, not a file for "
+    "MTG Arena. The chat cannot open saved copies again yet."
+)
 
 
 # --------------------------------------------------------------------------
-# The session: one working deck and the folder that may be read
+# The session: one working deck and the folders that may be used
 # --------------------------------------------------------------------------
 
 class DeckSession:
-    """The working deck of one chat and the folder deck files are read from.
+    """The working deck of one chat and the folders its files may be in.
 
     db is the card knowledge database as opened by card_tools.open_database.
     decks_dir is the deck folder. working is the WorkingDeck, or None until
-    a deck is imported.
+    a deck is imported. revision goes up every time the working deck is
+    imported or changed.
     """
 
     def __init__(self, db, decks_dir):
         self.db = db
         self.decks_dir = Path(decks_dir).resolve()
+        self.saved_dir = self.decks_dir / "saved"
         self.working = None
+        self.revision = 0
+        self._kept = None  # the working deck as last imported or saved
+
+    def _state(self):
+        return dataclasses.asdict(self.working.get_current_deck())
 
     def deck(self):
         """The WorkingDeck; DeckError when no deck has been imported."""
         if self.working is None:
             raise decks.DeckError(NO_DECK)
         return self.working
+
+    def has_unsaved_changes(self):
+        """Whether the working deck was changed since it was imported or saved."""
+        return self.working is not None and self._state() != self._kept
 
     def deck_files(self):
         """The .txt files in the deck folder, as paths from that folder."""
@@ -103,7 +128,31 @@ class DeckSession:
         self.working = working_deck.import_working_deck(
             self.db, file_path, directory, deck_format
         )
+        self._kept = self._state()
+        self.revision += 1
         return self.working
+
+    def save(self, name=None):
+        """Save the working deck as a new JSON file. Returns the file's path.
+
+        The file is created in saved_dir and named after name, or else after
+        the deck; an existing file is never replaced.
+        """
+        path = self.deck().save_deck(self.saved_dir, name)
+        self._kept = self._state()
+        return path
+
+    def changed(self, message):
+        """Record a change that was made; returns its result for the model."""
+        self.revision += 1
+        deck = self.working.get_current_deck()
+        return {
+            "done": message,
+            "cards_per_section": {
+                section: sum(entry.quantity for entry in getattr(deck, section))
+                for section in decks.SECTIONS
+            },
+        }
 
     def call_tool(self, name, arguments):
         """Run one tool of the chat and return its result as a dictionary.
@@ -253,6 +302,45 @@ def deck_summary(db, deck):
 
 
 # --------------------------------------------------------------------------
+# Arguments sent by the model
+# --------------------------------------------------------------------------
+
+def integer(value, name):
+    """A whole number sent by the model, which may write 2, 2.0 or "2"."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    elif isinstance(value, str):
+        try:
+            value = int(value.strip())
+        except ValueError:
+            pass
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise decks.DeckError(f"{name} must be a whole number, not {value!r}")
+    return value
+
+
+def card_reference(args):
+    """The card of the deck a call is about: a card id, or an entry's name."""
+    if args.get("card_id") is not None:
+        return integer(args["card_id"], "card_id")
+    name = args.get("card_name")
+    if isinstance(name, str) and name.strip():
+        return name
+    raise decks.DeckError(
+        "give the card_id of the card, or the card_name of a deck entry that "
+        "has no card id"
+    )
+
+
+def card_label(db, card):
+    """A card's name for a message; card is a card id or an entry's name."""
+    if isinstance(card, int):
+        row = card_tools.card_by_id(db, card)
+        return row["name"] if row is not None else f"card id {card}"
+    return decks.one_line(card)
+
+
+# --------------------------------------------------------------------------
 # Tools
 # --------------------------------------------------------------------------
 
@@ -265,6 +353,8 @@ def import_deck(session, args):
     deck_format = args.get("format")
     if deck_format is not None and not isinstance(deck_format, str):
         raise decks.DeckError("format must be text, for example \"Standard\"")
+    if session.has_unsaved_changes() and args.get("discard_changes") is not True:
+        raise decks.DeckError(UNSAVED_CHANGES)
     try:
         working = session.import_file(path.strip(), deck_format)
     except decks.DeckError as exc:
@@ -280,9 +370,86 @@ def get_deck_summary(session, args):
     return deck_summary(session.db, session.deck().get_current_deck())
 
 
+def add_card(session, args):
+    card_id = integer(args["card_id"], "card_id")
+    quantity = integer(args["quantity"], "quantity")
+    section = working_deck.section_name(args["section"])
+    session.deck().add_card(card_id, quantity, section)
+    return session.changed(
+        f"added {quantity} x {card_label(session.db, card_id)} to the {section}"
+    )
+
+
+def remove_card(session, args):
+    card = card_reference(args)
+    quantity = integer(args["quantity"], "quantity")
+    section = working_deck.section_name(args["section"])
+    session.deck().remove_card(card, quantity, section)
+    return session.changed(
+        f"removed {quantity} x {card_label(session.db, card)} from the {section}"
+    )
+
+
+def move_card(session, args):
+    card = card_reference(args)
+    quantity = integer(args["quantity"], "quantity")
+    source = working_deck.section_name(args["from_section"])
+    destination = working_deck.section_name(args["to_section"])
+    session.deck().move_card(card, quantity, source, destination)
+    return session.changed(
+        f"moved {quantity} x {card_label(session.db, card)} "
+        f"from the {source} to the {destination}"
+    )
+
+
+def replace_card(session, args):
+    card = card_reference(args)
+    replacement = integer(args["replacement_card_id"], "replacement_card_id")
+    quantity = integer(args["quantity"], "quantity")
+    section = working_deck.section_name(args["section"])
+    session.deck().replace_card(card, replacement, quantity, section)
+    return session.changed(
+        f"replaced {quantity} x {card_label(session.db, card)} "
+        f"with {card_label(session.db, replacement)} in the {section}"
+    )
+
+
+def save_deck(session, args):
+    name = args.get("name")
+    if name is not None and not isinstance(name, str):
+        raise decks.DeckError("name must be text")
+    path = session.save(name or None)
+    return {
+        "done": "saved a working copy of the deck",
+        "file": str(path),
+        "note": SAVED_NOTE,
+    }
+
+
 # --------------------------------------------------------------------------
 # Tool descriptions offered to the model
 # --------------------------------------------------------------------------
+
+SECTION = {
+    "type": "string",
+    "enum": list(decks.SECTIONS),
+    "description": "The section of the deck.",
+}
+CARD_ID = {
+    "type": "integer",
+    "description": "The card's id in the card database: \"card_id\" in deck "
+    "entries, \"id\" in card search results.",
+}
+CARD_NAME = {
+    "type": "string",
+    "description": "Only for a deck entry whose card_id is null (a card that "
+    "was not identified in the card database): the entry's name. Use card_id "
+    "for every other card.",
+}
+QUANTITY = {
+    "type": "integer",
+    "description": "The number of copies, at least 1.",
+}
 
 # Each tool: name -> (function(session, arguments), description,
 # argument properties, names of the required arguments).
@@ -298,7 +465,8 @@ TOOLS = {
         "several cards (ambiguous) and cards used in more copies than the "
         "user owns (unowned). Those cards stay in the deck. When the import "
         "fails, the result has \"error\" and \"deck_files\", the files that "
-        "can be imported.",
+        "can be imported. Importing is refused while the working deck has "
+        "changes that were not saved, unless discard_changes is true.",
         {
             "file_path": {
                 "type": "string",
@@ -311,20 +479,25 @@ TOOLS = {
                 "example \"Standard\". Leave it out when the user has not "
                 "said; it is never guessed.",
             },
+            "discard_changes": {
+                "type": "boolean",
+                "description": "Set this to true only after the user agreed "
+                "to lose the changes of the working deck that were not saved.",
+            },
         },
         ("file_path",),
     ),
     "get_current_deck": (
         get_current_deck,
-        "Get the working deck: its name, format, the file it was imported "
-        "from, and the entries of its sections commander, companion, "
-        "mainboard and sideboard. Each entry has card_id (null when the card "
-        "was not identified in the card database), name, quantity (copies in "
-        "the deck), the printing when the file gave one and, for identified "
-        "cards, type, mana cost and \"owned\" (copies the user owns). Rules "
-        "text is not included (use get_card_details). \"issues\" lists "
-        "unknown, ambiguous and unowned cards and lines of the file that "
-        "were left out. For counts, use get_deck_summary.",
+        "Get the working deck as it is now: its name, format, the file it "
+        "was imported from, and the entries of its sections commander, "
+        "companion, mainboard and sideboard. Each entry has card_id (null "
+        "when the card was not identified in the card database), name, "
+        "quantity (copies in the deck), the printing when the file gave one "
+        "and, for identified cards, type, mana cost and \"owned\" (copies "
+        "the user owns). Rules text is not included (use get_card_details). "
+        "\"issues\" lists unknown, ambiguous and unowned cards and lines of "
+        "the file that were left out. For counts, use get_deck_summary.",
         {},
         (),
     ),
@@ -341,6 +514,85 @@ TOOLS = {
         "its front face, and cards that were not identified in the card "
         "database under \"unidentified\".",
         {},
+        (),
+    ),
+    "add_card": (
+        add_card,
+        "Add copies of a card from the user's collection to a section of the "
+        "working deck. Refused when the card is not in the card database, "
+        "when the user owns no copies of it, or when the deck would then use "
+        "more copies than the user owns, counting every section (basic lands "
+        "have no limit). The result has \"done\" when the card was added and "
+        "\"error\" when it was not.",
+        {"card_id": CARD_ID, "quantity": QUANTITY, "section": SECTION},
+        ("card_id", "quantity", "section"),
+    ),
+    "remove_card": (
+        remove_card,
+        "Remove copies of a card from a section of the working deck. Refused "
+        "when the section holds fewer copies than asked. Give card_id, or "
+        "card_name for an entry that has no card id.",
+        {
+            "card_id": CARD_ID,
+            "card_name": CARD_NAME,
+            "quantity": QUANTITY,
+            "section": SECTION,
+        },
+        ("quantity", "section"),
+    ),
+    "move_card": (
+        move_card,
+        "Move copies of a card from one section of the working deck to "
+        "another, for example from the mainboard to the sideboard. The "
+        "copies keep their printing. Refused when the section holds fewer "
+        "copies than asked. Give card_id, or card_name for an entry that has "
+        "no card id.",
+        {
+            "card_id": CARD_ID,
+            "card_name": CARD_NAME,
+            "quantity": QUANTITY,
+            "from_section": dict(SECTION, description="The section to take from."),
+            "to_section": dict(SECTION, description="The section to move to."),
+        },
+        ("quantity", "from_section", "to_section"),
+    ),
+    "replace_card": (
+        replace_card,
+        "Replace copies of a card in a section of the working deck with the "
+        "same number of copies of a card from the user's collection. The "
+        "replacement is checked like an added card: the user must own it, in "
+        "enough copies. When the call is refused nothing changes: the card "
+        "that was to be replaced stays in the deck. Give card_id, or "
+        "card_name for an entry that has no card id, for the card to take "
+        "out.",
+        {
+            "card_id": CARD_ID,
+            "card_name": CARD_NAME,
+            "replacement_card_id": {
+                "type": "integer",
+                "description": "The id in the card database of the card to "
+                "put in.",
+            },
+            "quantity": QUANTITY,
+            "section": SECTION,
+        },
+        ("replacement_card_id", "quantity", "section"),
+    ),
+    "save_deck": (
+        save_deck,
+        "Save the working deck as a working copy in the application's own "
+        "format (not a file for MTG Arena). A new file is always created and "
+        "no existing file is replaced, so the name can differ from the one "
+        "asked for: \"file\" in the result is the path of the file that was "
+        "created. The deck was saved only if the result has \"file\". Saved "
+        "copies cannot be opened again in the chat yet.",
+        {
+            "name": {
+                "type": "string",
+                "description": "Name for the saved copy; the deck's name when "
+                "left out.",
+            },
+        },
         (),
     ),
 }
