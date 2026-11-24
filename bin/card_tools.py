@@ -1,9 +1,10 @@
 """Read-only lookups in the card knowledge database for the chat assistant.
 
-These are the only ways the chat assistant can reach the database built by
-bin/construct_knowledge and classified by bin/classify_cards. Nothing in this
-module talks to an AI model: it holds the lookup functions, the descriptions
-of them that are offered to the model as tools, and call_tool() to run one.
+These are the only ways the chat assistant and the deck import (decks.py) can
+reach the database built by bin/construct_knowledge and classified by
+bin/classify_cards. Nothing in this module talks to an AI model: it holds the
+lookup functions, the descriptions of them that are offered to the model as
+tools, and call_tool() to run one.
 
 The database is opened read-only, every value coming from the model is passed
 to SQL as a parameter, and every result is limited in size.
@@ -116,12 +117,14 @@ def page_bounds(args):
     return min(max(limit, 1), MAX_LIMIT), max(offset, 0)
 
 
+def escape_like(value):
+    """The value with the wildcard characters of LIKE escaped."""
+    return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def contains(value):
     """LIKE pattern for text that contains the value."""
-    escaped = (
-        str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    )
-    return f"%{escaped}%"
+    return f"%{escape_like(value)}%"
 
 
 def add_contains(where, params, column, value):
@@ -185,6 +188,31 @@ def card_info(row, full):
             if row[field] is not None:
                 card[field] = row[field]
     return card
+
+
+def card_by_id(db, card_id):
+    """The card with this id as a row of CARD_SELECT, or None."""
+    return db.execute(f"{CARD_SELECT} WHERE d.id = ?", (card_id,)).fetchone()
+
+
+def cards_by_name(db, name):
+    """The cards a name refers to, as rows of CARD_SELECT.
+
+    The name is matched exactly, ignoring case. A card with several faces is
+    stored under its full name ("Front // Back") but is often called by its
+    front face alone, so when no card has exactly this name, the cards whose
+    front face has it are returned. More than one row means the name is
+    ambiguous; no rows means no card has it.
+    """
+    rows = db.execute(
+        f"{CARD_SELECT} WHERE d.name = ? COLLATE NOCASE ORDER BY d.id", (name,)
+    ).fetchall()
+    if not rows:
+        rows = db.execute(
+            f"{CARD_SELECT} WHERE d.name LIKE ? ESCAPE '\\' ORDER BY d.name",
+            (escape_like(name) + " // %",),
+        ).fetchall()
+    return rows
 
 
 def find_cards(db, where, params, args, full):
