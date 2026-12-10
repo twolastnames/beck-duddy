@@ -4,7 +4,7 @@
 Starts a conversation in the terminal. The assistant answers questions about
 the cards in the knowledge database (built by bin/construct_knowledge and
 classified by bin/classify_cards) and looks them up through the tools in
-card_tools.py; it cannot change the database.
+lib/card_tools.py; it cannot change the database.
 
 The assistant can also work on a deck. An MTG Arena deck file is imported
 into a working deck in memory, which the assistant inspects, changes and
@@ -44,16 +44,21 @@ import os
 import sys
 from pathlib import Path
 
-import card_tools
-import deck_tools
-import decks
+ROOT = Path(__file__).resolve().parent.parent
+# Modules are being moved from bin to lib. lib is searched first; the modules
+# still in bin are found because Python also searches this program's folder.
+sys.path.insert(0, str(ROOT / "lib"))
+
+import card_tools  # noqa: E402
+import deck_tools  # noqa: E402
+import decks  # noqa: E402
 
 try:
     import readline  # noqa: F401  (line editing for input(), where available)
 except ImportError:
     pass
 
-DEFAULT_VOCABULARY = Path(__file__).resolve().parent.parent / "vocabulary.json"
+DEFAULT_VOCABULARY = ROOT / "vocabulary.json"
 MAX_TOOL_ROUNDS = 10
 
 COMMANDS = """\
