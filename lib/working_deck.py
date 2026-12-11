@@ -203,3 +203,168 @@ class WorkingDeck:
         return self._deck
 
     def issues(self):
+        """What is wrong with the working deck as it is now. Returns [Issue].
+
+        Entries that are not identified in the card database (unknown or
+        ambiguous names) and cards used beyond the copies owned.
+        """
+        try:
+            # Names are looked up again on a copy to tell which entries are
+            # unknown and which are ambiguous; the working deck is not touched.
+            return (
+                decks.resolve_deck(self._db, copy.deepcopy(self._deck))
+                + decks.check_ownership(self._db, self._deck)
+            )
+        except sqlite3.Error as exc:
+            raise decks.DeckError(f"database error: {exc}") from exc
+
+    # ----------------------------------------------------------------------
+    # Changes
+    # ----------------------------------------------------------------------
+
+    def add_card(self, card_id, quantity, section):
+        """Add copies of a card the user owns to a section.
+
+        The card must be in the card database and the user must own enough
+        copies of it, counting the ones already in the working deck.
+        """
+        section = section_name(section)
+        quantity = checked_quantity(quantity)
+
+        def edit(draft):
+            put_card(getattr(draft, section), self._owned_card(card_id), quantity)
+
+        self._apply(edit)
+
+    def remove_card(self, card, quantity, section):
+        """Remove copies of a card from a section.
+
+        card is a card id, or the name of an entry that has no card id.
+        """
+        section = section_name(section)
+        quantity = checked_quantity(quantity)
+        self._apply(
+            lambda draft: take(getattr(draft, section), card, quantity, section)
+        )
+
+    def move_card(self, card, quantity, source, destination):
+        """Move copies of a card from one section to another.
+
+        card is a card id, or the name of an entry that has no card id. The
+        copies keep their printing information.
+        """
+        source = section_name(source)
+        destination = section_name(destination)
+        quantity = checked_quantity(quantity)
+        if source == destination:
+            raise EditError(f"the cards are already in the {source}")
+
+        def edit(draft):
+            for part in take(getattr(draft, source), card, quantity, source):
+                put(getattr(draft, destination), part)
+
+        self._apply(edit)
+
+    def replace_card(self, card, replacement_id, quantity, section):
+        """Replace copies of a card in a section with a card the user owns.
+
+        card is a card id, or the name of an entry that has no card id. The
+        replacement must be in the card database and the user must own
+        enough copies of it, counting the ones already in the working deck.
+        """
+        section = section_name(section)
+        quantity = checked_quantity(quantity)
+
+        def edit(draft):
+            row = self._owned_card(replacement_id)
+            if card == replacement_id:
+                raise EditError("the replacement is the same card")
+            entries = getattr(draft, section)
+            take(entries, card, quantity, section)
+            put_card(entries, row, quantity)
+
+        self._apply(edit)
+
+    def _owned_card(self, card_id):
+        """The database row of a card that may be added; EditError otherwise."""
+        if isinstance(card_id, bool) or not isinstance(card_id, int):
+            raise EditError(f"the card id must be a whole number, not {card_id!r}")
+        row = card_tools.card_by_id(self._db, card_id)
+        if row is None:
+            raise EditError(f"no card with id {card_id} is in the card database")
+        if row["owned"] == 0:
+            raise EditError(
+                f"{row['name']} cannot be added: you own no copies of it"
+            )
+        return row
+
+    def _apply(self, edit):
+        """Make a change on a draft of the working deck; keep it when allowed.
+
+        The change is refused when it makes the deck use more copies of a
+        card than the user owns, unless the deck already used at least that
+        many (cards that came with the import can be moved and removed).
+        """
+        try:
+            draft = copy.deepcopy(self._deck)
+            edit(draft)
+            before = overused(self._db, self._deck)
+            for issue in decks.check_ownership(self._db, draft):
+                if (
+                    issue.kind == "unowned"
+                    and issue.quantity > before.get(issue.card_name, 0)
+                ):
+                    owned = f"only {issue.owned}" if issue.owned else "none"
+                    raise EditError(
+                        f"that would put {issue.quantity} x {issue.card_name} "
+                        f"in the deck: you own {owned}"
+                    )
+        except sqlite3.Error as exc:
+            raise EditError(f"database error: {exc}") from exc
+
+        for section in decks.SECTIONS:
+            setattr(self._deck, section, getattr(draft, section))
+
+    # ----------------------------------------------------------------------
+    # Saving and exporting
+    # ----------------------------------------------------------------------
+
+    def save_deck(self, directory, name=None):
+        """Save the working deck as a new JSON file. Returns the file's path.
+
+        The file is created in directory (which is created when missing) and
+        named after name, or else after the deck. An existing file is never
+        replaced: when the name is taken, "-2", "-3" and so on is added.
+        """
+        stem = decks.file_stem(name or self._deck.name or "deck")
+        text = json.dumps(
+            {"version": SAVE_VERSION, **dataclasses.asdict(self._deck)},
+            ensure_ascii=False, indent=1,
+        ) + "\n"
+        try:
+            return decks.write_new_file(
+                Path(directory).resolve() / f"{stem}.json", text
+            )
+        except OSError as exc:
+            raise decks.DeckError(
+                f"cannot save the deck in {directory}: {exc}"
+            ) from exc
+
+    def export_deck(self, file_path=None, directory=None):
+        """Write the working deck to a new MTG Arena deck file. Returns its path.
+
+        The arguments are those of decks.export_deck, which does the work: a
+        new .txt file is always created, in directory only when one is
+        given, and no existing file is ever replaced.
+        """
+        return decks.export_deck(self._deck, file_path, directory)
+
+
+def import_working_deck(db, file_path, directory=None, deck_format=None):
+    """Import a deck file and return a WorkingDeck for it.
+
+    The arguments are those of decks.import_deck, which does the import; the
+    file is only read.
+    """
+    deck, issues = decks.import_deck(db, file_path, directory, deck_format)
+    return WorkingDeck(db, deck, issues)
