@@ -1046,8 +1046,8 @@ class DeckToolsTest(unittest.TestCase):
             "What happened?",
             f"/import {self.source}",
             "n",
-            "/save",
-            "/save My Copy",
+            "/export",
+            "/export My Copy",
             f"/import {self.source}",
             "Remove a Forest.",
             "/quit",
@@ -1073,7 +1073,9 @@ class DeckToolsTest(unittest.TestCase):
         )
         self.assertIn("One Shock was removed.", out)
 
-        # Unsaved changes are not replaced or left without asking.
+        # Changes that were not exported are not replaced or left without
+        # asking. After the exports nothing would be lost, so the import that
+        # follows them does not ask.
         self.assertEqual(
             [prompt for prompt in self.prompts if "[y/N]" in prompt],
             [
@@ -1083,20 +1085,16 @@ class DeckToolsTest(unittest.TestCase):
             ],
         )
         self.assertIn("Import cancelled.", out)
-        self.assertIn(
-            f"Saved a working copy to {self.saved / 'Test Deck.json'}", out
-        )
-        self.assertIn(f"Saved a working copy to {self.saved / 'My Copy.json'}", out)
+        self.assertIn(f"Exported to {self.exports / 'Test Deck.txt'}", out)
+        self.assertIn(f"Exported to {self.exports / 'My Copy.txt'}", out)
         self.assertEqual(
-            sorted(os.listdir(self.saved)), ["My Copy.json", "Test Deck.json"]
+            sorted(os.listdir(self.exports)), ["My Copy.txt", "Test Deck.txt"]
         )
-        data = json.loads(
-            (self.saved / "Test Deck.json").read_text(encoding="utf-8")
-        )
-        self.assertEqual(
-            (data["mainboard"][1]["card_name"], data["mainboard"][1]["quantity"]),
-            ("Shock", 2),
-        )
+        for name in ("Test Deck.txt", "My Copy.txt"):
+            with self.subTest(file=name):
+                self.assertEqual(
+                    self.read(self.exports / name), DECK_WITH_2_SHOCKS
+                )
 
         # The second import replaced the deck; then one Forest was removed.
         self.assertEqual(
