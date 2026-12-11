@@ -1,4 +1,4 @@
-"""Tests for the deck tools of the chat (bin/deck_tools.py, bin/chat).
+"""Tests for the deck tools of the chat (lib/deck_tools.py, bin/chat).
 
 The chat is driven by a scripted stand-in for the model; no AI is called.
 
@@ -19,8 +19,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-BIN = Path(__file__).resolve().parent.parent / "bin"
-sys.path.insert(0, str(BIN))
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin"  # the programs; bin/chat is loaded from here
+LIB = ROOT / "lib"  # the modules that are tested
+sys.path.insert(0, str(LIB))
 
 import card_tools  # noqa: E402
 import deck_tools  # noqa: E402
