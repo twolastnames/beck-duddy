@@ -172,7 +172,6 @@ Commands inside the chat:
 | `/import PATH` | imports an MTG Arena deck file as the working deck |
 | `/deck` | shows the working deck |
 | `/export [NAME]` | writes the working deck to a new MTG Arena deck file |
-| `/save [NAME]` | saves a working copy of the deck to a new file |
 | `/reset` | forgets the conversation so far (the working deck is kept) |
 | `/quit` | leaves |
 
