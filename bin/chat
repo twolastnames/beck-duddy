@@ -9,7 +9,7 @@ lib/card_tools.py; it cannot change the database.
 The assistant can also work on a deck. An MTG Arena deck file is imported
 into a working deck in memory, which the assistant inspects, changes and
 exports through the tools in deck_tools.py. Deck files are only read, never
-changed, and exporting and saving only ever create new files.
+changed, and exporting only ever creates a new file.
 
 Folders:
   --decks-dir    the folder the assistant may read deck files (.txt) from
@@ -17,7 +17,6 @@ Folders:
                  anywhere
   --export-dir   the folder exported MTG Arena deck files are created in
                  (default: "exports" inside the deck folder)
-Saved working copies are new files in "saved" inside the deck folder.
 
 The model is called through LiteLLM:
   CHAT_MODEL           model name (or use --model), for example
@@ -30,7 +29,6 @@ In the chat:
   /import PATH    import an MTG Arena deck file as the working deck
   /deck           show the working deck
   /export [NAME]  write the working deck to a new MTG Arena deck file
-  /save [NAME]    save a working copy of the deck to a new file
   /reset          forget the conversation so far (the working deck is kept)
   /quit           leave
 
@@ -65,11 +63,10 @@ COMMANDS = """\
   /import PATH    import an MTG Arena deck file as the working deck
   /deck           show the working deck
   /export [NAME]  write the working deck to a new MTG Arena deck file
-  /save [NAME]    save a working copy of the deck to a new file
   /reset          forget the conversation so far (the working deck is kept)
   /quit           leave"""
 
-UNSAVED = "The working deck has changes that were not saved or exported."
+UNSAVED = "The working deck has changes that were not exported."
 
 # Notes from the application to the model, sent with the user's next question.
 IMPORT_NOTE = (
@@ -193,27 +190,23 @@ a change happened only if its result has "done", and an "error" means it \
 did not happen and the deck is as it was. To show the updated deck, call \
 get_current_deck again rather than working it out yourself.
 
-Exporting and saving the deck
-Changes exist only in memory until the deck is exported or saved. \
-export_deck writes the working deck to a new MTG Arena deck file (.txt) in \
-the export folder. The application writes that file from the working deck: \
+Exporting the deck
+Changes exist only in memory until the deck is exported. export_deck writes \
+the working deck to a new MTG Arena deck file (.txt) in the export folder, \
+and it is the only way to keep the deck: when the user asks to save the \
+deck, export it. The application writes that file from the working deck: \
 never type out the contents of a deck file yourself in place of an export. \
-save_deck writes a working copy to a new file in the application's own \
-format, which MTG Arena cannot read and the chat cannot open again yet. \
-When the user wants a file for Arena ("export this deck", "save it as an \
-Arena file"), use export_deck, and pass file_name only when the user gave a \
-name. When the user only says "save" and it is not clear which of the two \
-they want, ask.
+Pass file_name only when the user gave a name.
 
-Neither tool replaces an existing file, so the file that is created can \
-have a different name from the one asked for. Say that the deck was \
-exported or saved only when the tool result has "file", and give the user \
-that path exactly as the result has it. When the result has "error", no \
-file was created: say so, and why. After an export, mention the "issues" in \
-the result, such as cards the user does not own: they are in the exported \
-file as they are in the deck. Importing another deck discards changes that \
-were not saved or exported: import_deck refuses to do that unless \
-discard_changes is true, which you set only after the user agreed.
+export_deck never replaces an existing file, so the file that is created \
+can have a different name from the one asked for. Say that the deck was \
+exported only when the tool result has "file", and give the user that path \
+exactly as the result has it. When the result has "error", no file was \
+created: say so, and why. After an export, mention the "issues" in the \
+result, such as cards the user does not own: they are in the exported file \
+as they are in the deck. Importing another deck discards changes that were \
+not exported: import_deck refuses to do that unless discard_changes is \
+true, which you set only after the user agreed.
 
 A deck file does not record the deck's format (Standard, Brawl and so on). \
 Do not assume one: when it matters for your advice, for example for deck \
@@ -492,9 +485,6 @@ def run_command(line, session, messages, notes):
             print_deck(working.get_current_deck(), deck_tools.deck_issues(working))
         elif command == "/export":
             export_command(session, argument)
-        elif command == "/save":
-            path = session.save(argument.strip().strip("\"'") or None)
-            print(f"Saved a working copy to {path}")
         else:
             print(f"Unknown command: {command}")
             print(COMMANDS)
@@ -526,7 +516,6 @@ def chat(litellm, model, session, system_prompt):
     print(COMMANDS)
     print(f"Deck folder:   {session.decks_dir}")
     print(f"Export folder: {session.export_dir}")
-    print(f"Saved copies:  {session.saved_dir}")
 
     while True:
         try:
@@ -605,8 +594,8 @@ def parse_args():
     )
     parser.add_argument(
         "--decks-dir", default="decks",
-        help="folder the assistant may read MTG Arena deck files (.txt) from; "
-        "saved working copies go to its \"saved\" folder (default: %(default)s)",
+        help="folder the assistant may read MTG Arena deck files (.txt) from "
+        "(default: %(default)s)",
     )
     parser.add_argument(
         "--export-dir",
