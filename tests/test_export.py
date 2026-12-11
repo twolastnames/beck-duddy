@@ -1,4 +1,4 @@
-"""Tests for exporting decks to MTG Arena deck files (bin/decks.py).
+"""Tests for exporting decks to MTG Arena deck files (lib/decks.py).
 
 Run from the repository root:
   python -m unittest discover -s tests
@@ -11,8 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-BIN = Path(__file__).resolve().parent.parent / "bin"
-sys.path.insert(0, str(BIN))
+LIB = Path(__file__).resolve().parent.parent / "lib"
+sys.path.insert(0, str(LIB))
 
 import card_tools  # noqa: E402
 import decks  # noqa: E402

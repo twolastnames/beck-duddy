@@ -1,4 +1,4 @@
-"""Tests for the editable working copy of a deck (bin/working_deck.py).
+"""Tests for the editable working copy of a deck (lib/working_deck.py).
 
 Run from the repository root:
   python -m unittest discover -s tests
@@ -12,8 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-BIN = Path(__file__).resolve().parent.parent / "bin"
-sys.path.insert(0, str(BIN))
+LIB = Path(__file__).resolve().parent.parent / "lib"
+sys.path.insert(0, str(LIB))
 
 import card_tools  # noqa: E402
 import test_decks  # noqa: E402  (the database schema and the sample cards)
