@@ -1,9 +1,10 @@
 """The deck tools of the chat assistant, and the deck they work on.
 
 A DeckSession belongs to one chat. It holds the working deck: the deck file
-that was imported last, as a working_deck.WorkingDeck, which keeps the
-imported deck and a separate copy in memory that the tools change. It also
-knows the folders that may be used:
+that was imported last, or a new deck that was started without cards, as a
+working_deck.WorkingDeck, which keeps the deck as it began and a separate
+copy in memory that the tools change. It also knows the folders that may be
+used:
 
   decks_dir   the only folder the assistant can read deck files from
   export_dir  the only folder exported deck files are created in
@@ -42,7 +43,8 @@ FILE_ISSUES = ("unreadable", "quantity")
 
 NO_DECK = (
     "no deck is loaded: import a deck file with import_deck, or ask the user "
-    "to type /import followed by the path of the file"
+    "to type /import followed by the path of the file, or /new to start a "
+    "deck without cards"
 )
 UNSAVED_CHANGES = (
     "the working deck has changes that were not saved or exported, and "
@@ -67,8 +69,8 @@ class DeckSession:
     db is the card knowledge database as opened by card_tools.open_database.
     decks_dir is the deck folder; export_dir is the folder for exported deck
     files, by default "exports" inside the deck folder. working is the
-    WorkingDeck, or None until a deck is imported. revision goes up every
-    time the working deck is imported or changed.
+    WorkingDeck, or None until a deck is imported or started. revision goes
+    up every time the working deck is imported, started or changed.
     """
 
     def __init__(self, db, decks_dir, export_dir=None):
@@ -81,13 +83,14 @@ class DeckSession:
         self.saved_dir = self.decks_dir / "saved"
         self.working = None
         self.revision = 0
-        self._kept = None  # the working deck as last imported, saved or exported
+        # The working deck as last imported, started, saved or exported.
+        self._kept = None
 
     def _state(self):
         return dataclasses.asdict(self.working.get_current_deck())
 
     def deck(self):
-        """The WorkingDeck; DeckError when no deck has been imported."""
+        """The WorkingDeck; DeckError when there is no working deck yet."""
         if self.working is None:
             raise decks.DeckError(NO_DECK)
         return self.working
@@ -95,7 +98,8 @@ class DeckSession:
     def has_unsaved_changes(self):
         """Whether the working deck was changed since it was last put in a file.
 
-        That is: since it was imported, saved or exported.
+        That is: since it was imported, saved or exported, or since it was
+        started as a new deck without cards.
         """
         return self.working is not None and self._state() != self._kept
 
@@ -141,6 +145,18 @@ class DeckSession:
         self.working = working_deck.import_working_deck(
             self.db, file_path, directory, deck_format
         )
+        self._kept = self._state()
+        self.revision += 1
+        return self.working
+
+    def new_deck(self, name=None):
+        """Start a new deck without cards as the working deck. Returns the WorkingDeck.
+
+        The name is optional. No file is read or created. The working deck
+        is replaced only when the new deck can be started; DeckError is
+        raised when the name cannot be used.
+        """
+        self.working = working_deck.new_working_deck(self.db, name)
         self._kept = self._state()
         self.revision += 1
         return self.working
@@ -539,8 +555,9 @@ TOOLS = {
     "get_current_deck": (
         get_current_deck,
         "Get the working deck as it is now: its name, format, the file it "
-        "was imported from, and the entries of its sections commander, "
-        "companion, mainboard and sideboard. Each entry has card_id (null "
+        "was imported from (null for a deck that was started without a "
+        "file), and the entries of its sections commander, companion, "
+        "mainboard and sideboard. Each entry has card_id (null "
         "when the card was not identified in the card database), name, "
         "quantity (copies in the deck), the printing when the file gave one "
         "and, for identified cards, type, mana cost and \"owned\" (copies "

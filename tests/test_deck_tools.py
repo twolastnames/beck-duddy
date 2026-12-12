@@ -26,6 +26,7 @@ sys.path.insert(0, str(LIB))
 
 import card_tools  # noqa: E402
 import deck_tools  # noqa: E402
+import decks  # noqa: E402
 import test_working_deck  # noqa: E402  (the sample card database)
 
 
@@ -629,6 +630,138 @@ class DeckToolsTest(unittest.TestCase):
         self.assertEqual(self.call("import_deck", {"file_path": "deck.txt"}), first)
 
     # ----------------------------------------------------------------------
+    # Starting a new deck
+    # ----------------------------------------------------------------------
+
+    def test_new_deck(self):
+        before = self.source_state()
+        working = self.session.new_deck()
+        self.assertIs(self.session.working, working)
+        self.assertEqual(self.session.revision, 1)
+        self.assertFalse(self.session.has_unsaved_changes())
+
+        # The deck has no name, no source file and no cards.
+        self.assertEqual(
+            self.call("get_current_deck"),
+            {
+                "name": None,
+                "format": None,
+                "source_file": None,
+                "sections": {
+                    "commander": [], "companion": [], "mainboard": [],
+                    "sideboard": [],
+                },
+                "issues": [],
+            },
+        )
+        summary = self.call("get_deck_summary")
+        self.assertIsNone(summary["name"])
+        self.assertEqual(summary["total_cards"], 0)
+        self.assertEqual(summary["by_type"], {})
+        self.assertEqual(
+            summary["sections"]["mainboard"], {"cards": 0, "by_type": {}}
+        )
+
+        # A deck without cards cannot be exported, and starting one created
+        # no file.
+        self.refused("export_deck", {}, "no cards to export")
+        self.assertEqual(os.listdir(self.decks), ["deck.txt"])
+
+        # Only the user can start a deck: the assistant has no tool for it.
+        self.assertEqual(
+            self.call("new_deck"), {"error": "unknown tool: new_deck"}
+        )
+
+        # Cards are added under the same rules as for an imported deck.
+        self.assertEqual(
+            self.call(
+                "add_card",
+                {"card_id": self.elves, "quantity": 4, "section": "mainboard"},
+            ),
+            {
+                "done": "added 4 x Llanowar Elves to the mainboard",
+                "cards_per_section": {
+                    "commander": 0, "companion": 0, "mainboard": 4,
+                    "sideboard": 0,
+                },
+            },
+        )
+        self.assertTrue(self.session.has_unsaved_changes())
+        result = self.call(
+            "add_card",
+            {"card_id": self.forest, "quantity": 2, "section": "mainboard"},
+        )
+        self.assertEqual(result["done"], "added 2 x Forest to the mainboard")
+        for arguments, text in (
+            ({"card_id": self.elves, "quantity": 1, "section": "sideboard"},
+             "you own only 4"),
+            ({"card_id": self.relic, "quantity": 1, "section": "mainboard"},
+             "you own no copies"),
+        ):
+            with self.subTest(arguments=arguments):
+                self.refused("add_card", arguments, text)
+
+        # The cards that were added are not discarded by an import.
+        self.refused("import_deck", {"file_path": "deck.txt"}, "discard_changes")
+
+        # A deck without a name is exported to a file called "deck".
+        result = self.call("export_deck")
+        self.assertEqual(result["file"], str(self.exports / "deck.txt"))
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(
+            self.read(self.exports / "deck.txt"),
+            "Deck\n4 Llanowar Elves\n2 Forest\n",
+        )
+        self.assertFalse(self.session.has_unsaved_changes())
+        self.assertEqual(self.source_state(), before)
+
+    def test_new_deck_names(self):
+        for name, expected in (
+            (None, None),
+            ("", None),
+            ("   ", None),
+            ("My Elves", "My Elves"),
+            ("  My \t Elves\n", "My Elves"),
+            ("x" * 195, "x" * 195),
+        ):
+            with self.subTest(name=name):
+                working = self.session.new_deck(name)
+                self.assertEqual(working.get_current_deck().name, expected)
+                self.assertFalse(self.session.has_unsaved_changes())
+
+        # A name that a deck file cannot hold is refused, and the working
+        # deck stays as it was.
+        revision = self.session.revision
+        with self.assertRaises(decks.DeckError):
+            self.session.new_deck("x" * 196)
+        self.assertIs(self.session.working, working)
+        self.assertEqual(self.session.revision, revision)
+
+        # The longest name allowed is read back from an exported file.
+        forest = {"card_id": self.forest, "quantity": 1, "section": "mainboard"}
+        self.call("add_card", forest)
+        result = self.call("export_deck")
+        self.assertIn("file", result)
+        again = self.call(
+            "import_deck", {"file_path": f"exports/{result['file_name']}"}
+        )
+        self.assertEqual(again["name"], "x" * 195)
+
+        # A named deck is exported under its name, which is in the file.
+        self.session.new_deck("My Elves")
+        self.call("add_card", forest)
+        result = self.call("export_deck")
+        self.assertEqual(result["file"], str(self.exports / "My Elves.txt"))
+        self.assertEqual(
+            self.read(self.exports / "My Elves.txt"),
+            "About\nName My Elves\n\nDeck\n1 Forest\n",
+        )
+        again = self.call("import_deck", {"file_path": "exports/My Elves.txt"})
+        self.assertEqual(again["name"], "My Elves")
+        self.assertEqual(self.cards(again, "mainboard"), [("Forest", 1)])
+        self.assertEqual(again["issues"], [])
+
+    # ----------------------------------------------------------------------
     # Exporting the deck
     # ----------------------------------------------------------------------
 
@@ -1169,6 +1302,80 @@ class DeckToolsTest(unittest.TestCase):
         self.assertEqual(
             [prompt for prompt in self.prompts if "[y/N]" in prompt], []
         )
+        self.assertEqual(self.source_state(), before)
+
+    def test_chat_with_a_new_deck(self):
+        before = self.source_state()
+        model = FakeModel([
+            reply(calls=[(
+                "add_card",
+                {"card_id": self.elves, "quantity": 4, "section": "mainboard"},
+            )]),
+            reply("Four Llanowar Elves were added."),
+            reply("The deck has no cards."),
+        ])
+        out, err = self.run_chat(model, [
+            "/new",
+            "/deck",
+            "/export",
+            "Add 4 Llanowar Elves.",
+            "/new Second Deck",
+            "n",
+            "/deck",
+            "/new \"Second Deck\"",
+            "y",
+            "/deck",
+            "What is in the deck?",
+            "/quit",
+        ])
+
+        # The command is listed, and a new deck needs no name.
+        self.assertIn("  /new [NAME]", out)
+        self.assertIn("Started a new deck without cards: (unnamed deck)", out)
+        self.assertIn("No cards.", out)
+        self.assertIn("error: the deck has no cards to export", err)
+
+        # The model is told about the new deck and can add cards to it.
+        self.assertEqual(
+            model.requests[0][-1],
+            {
+                "role": "user",
+                "content": f"{chat.NEW_NOTE}\n\nAdd 4 Llanowar Elves.",
+            },
+        )
+        self.assertIn("    done: added 4 x Llanowar Elves to the mainboard", err)
+        self.assertIn("Four Llanowar Elves were added.", out)
+
+        # A deck with changes that were not exported is not replaced without
+        # asking; when the user says no, it is kept.
+        self.assertEqual(
+            [prompt for prompt in self.prompts if "[y/N]" in prompt],
+            [f"{chat.UNSAVED} Replace it anyway? [y/N] "] * 2,
+        )
+        self.assertIn("New deck cancelled.", out)
+        self.assertIn("Mainboard: 4 card(s)", out)
+        self.assertIn("  4 Llanowar Elves", out)
+
+        # The second deck has a name and replaced the first one. Leaving it
+        # unchanged does not ask anything.
+        self.assertIn("Started a new deck without cards: Second Deck", out)
+        self.assertEqual(
+            model.requests[2][-1]["content"],
+            f"{chat.NEW_NOTE}\n\nWhat is in the deck?",
+        )
+        self.assertIn("The deck has no cards.", out)
+        self.assertEqual(model.replies, [])
+        deck = self.call("get_current_deck")
+        self.assertEqual(deck["name"], "Second Deck")
+        self.assertIsNone(deck["source_file"])
+        self.assertEqual(
+            deck["sections"],
+            {"commander": [], "companion": [], "mainboard": [], "sideboard": []},
+        )
+
+        # No file was read, changed or created.
+        self.assertFalse(self.exports.exists())
+        self.assertEqual(os.listdir(self.decks), ["deck.txt"])
         self.assertEqual(self.source_state(), before)
 
     def test_failed_request_does_not_stop_the_chat(self):

@@ -1,10 +1,11 @@
-"""An editable working copy of an imported deck.
+"""An editable working copy of a deck.
 
 decks.import_deck turns a deck file into a Deck. A WorkingDeck keeps that
 deck as it was imported and holds a separate copy of it that can be changed
 with add_card, remove_card, move_card and replace_card. Changes only ever
 touch the working copy, which lives in memory: never the imported deck, and
-never the file it came from.
+never the file it came from. A WorkingDeck can also be started without a
+file, as a new deck with no cards (see new_working_deck).
 
 A change is made on a draft first and kept only when it is allowed, so a
 refused change (EditError) leaves the working deck exactly as it was. A
@@ -31,6 +32,9 @@ import decks
 SECTION_ALIASES = {"deck": "mainboard", "main": "mainboard", "side": "sideboard"}
 
 SAVE_VERSION = 1
+
+# The longest deck name whose "Name ..." line of a deck file is read back.
+MAX_NAME_LENGTH = decks.MAX_LINE_LENGTH - len("Name ")
 
 
 class EditError(decks.DeckError):
@@ -175,10 +179,11 @@ def overused(db, deck):
 # --------------------------------------------------------------------------
 
 class WorkingDeck:
-    """An imported deck together with an editable working copy of it.
+    """A deck as it was imported or started, with an editable working copy of it.
 
     db is the card knowledge database as opened by card_tools.open_database.
-    deck is the imported Deck and issues what its import reported. The
+    deck is the imported Deck and issues what its import reported; for a new
+    deck, deck is a Deck without cards and there are no issues. The
     sections are "commander", "companion", "mainboard" and "sideboard"
     ("deck", "main" and "side" are also understood).
     """
@@ -191,7 +196,7 @@ class WorkingDeck:
 
     @property
     def original(self):
-        """The deck as it was imported.
+        """The deck as it was imported, or started without cards.
 
         A fresh copy every time, so nothing that is done to it can reach the
         one kept here.
@@ -368,3 +373,18 @@ def import_working_deck(db, file_path, directory=None, deck_format=None):
     """
     deck, issues = decks.import_deck(db, file_path, directory, deck_format)
     return WorkingDeck(db, deck, issues)
+
+
+def new_working_deck(db, name=None):
+    """Start a new deck with no cards and return a WorkingDeck for it.
+
+    The name is optional: without one, or with a blank one, the deck has no
+    name. No file is read or created. DeckError is raised for a name that is
+    too long to be written to a deck file.
+    """
+    name = decks.one_line(str(name or "")) or None
+    if name and len(name) > MAX_NAME_LENGTH:
+        raise decks.DeckError(
+            f"the deck name is too long: use at most {MAX_NAME_LENGTH} characters"
+        )
+    return WorkingDeck(db, decks.Deck(name=name))

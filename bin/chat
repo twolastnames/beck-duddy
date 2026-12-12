@@ -7,9 +7,10 @@ classified by bin/classify_cards) and looks them up through the tools in
 lib/card_tools.py; it cannot change the database.
 
 The assistant can also work on a deck. An MTG Arena deck file is imported
-into a working deck in memory, which the assistant inspects, changes and
-exports through the tools in deck_tools.py. Deck files are only read, never
-changed, and exporting only ever creates a new file.
+into a working deck in memory, or a new working deck is started without
+cards. The assistant inspects, changes and exports the working deck through
+the tools in deck_tools.py. Deck files are only read, never changed, and
+exporting only ever creates a new file.
 
 Folders:
   --decks-dir    the folder the assistant may read deck files (.txt) from
@@ -27,6 +28,7 @@ The model must support tool calling.
 
 In the chat:
   /import PATH    import an MTG Arena deck file as the working deck
+  /new [NAME]     start a new deck without cards as the working deck
   /deck           show the working deck
   /export [NAME]  write the working deck to a new MTG Arena deck file
   /reset          forget the conversation so far (the working deck is kept)
@@ -61,6 +63,7 @@ MAX_TOOL_ROUNDS = 10
 
 COMMANDS = """\
   /import PATH    import an MTG Arena deck file as the working deck
+  /new [NAME]     start a new deck without cards as the working deck
   /deck           show the working deck
   /export [NAME]  write the working deck to a new MTG Arena deck file
   /reset          forget the conversation so far (the working deck is kept)
@@ -73,6 +76,11 @@ IMPORT_NOTE = (
     "[Note from the application, not written by the user: the user imported "
     "a deck file with the /import command. It is now the working deck and "
     "replaces any earlier one; call get_current_deck to see it.]"
+)
+NEW_NOTE = (
+    "[Note from the application, not written by the user: the user started "
+    "a new deck without cards with the /new command. It is now the working "
+    "deck and replaces any earlier one; call get_current_deck to see it.]"
 )
 DECK_NOTE = (
     "[Note from the application, not written by the user: a working deck is "
@@ -140,16 +148,20 @@ one card producing what the other needs. Point out cards that work against \
 each other as well.
 
 Looking at a deck
-The user can have one working deck in this chat: a copy, held in memory, of \
-an MTG Arena deck file. import_deck reads a .txt file from the deck folder \
+The user can have one working deck in this chat, held in memory: a copy of \
+an MTG Arena deck file, or a deck that was started without cards. \
+import_deck reads a .txt file from the deck folder \
 and makes it the working deck. The user can also import a file from anywhere \
-with the /import command, and a note in their message tells you when they \
-did. You cannot read any other files: if a deck file is not in the deck \
-folder, ask the user to type /import followed by its path. get_current_deck \
+with the /import command, or start a new deck without cards with the /new \
+command (a name for it is optional), and a note in their message tells you \
+when they did. You cannot read any other files: if a deck file is not in \
+the deck folder, ask the user to type /import followed by its path. You \
+cannot start a new deck yourself either: when the user wants to build a \
+deck from nothing, ask them to type /new. get_current_deck \
 returns the cards of the working deck and get_deck_summary its counts. When \
 the user refers to their deck and you have not seen it in this \
 conversation, call get_current_deck first; if no deck is loaded, ask which \
-file to import.
+file to import, or whether to start a new deck with /new.
 
 Take everything you say about the deck from these tools, never from memory \
 or from a file name. For any count (cards in the deck or in a section, \
@@ -415,6 +427,8 @@ def print_deck(deck, issues, entries=True):
     if deck.format:
         title += f" [{deck.format}]"
     print(title)
+    if not any(getattr(deck, section) for section in decks.SECTIONS):
+        print("No cards.")
     for section in decks.SECTIONS:
         cards = getattr(deck, section)
         if not cards:
@@ -450,6 +464,22 @@ def import_command(session, argument):
     return True
 
 
+def new_command(session, argument):
+    """Start a new deck without cards. Returns whether a deck was started.
+
+    The argument is the deck's name, which is optional.
+    """
+    if session.has_unsaved_changes() and not confirm(
+        f"{UNSAVED} Replace it anyway?"
+    ):
+        print("New deck cancelled.")
+        return False
+    working = session.new_deck(argument.strip().strip("\"'") or None)
+    deck = working.get_current_deck()
+    print(f"Started a new deck without cards: {deck.name or '(unnamed deck)'}")
+    return True
+
+
 def export_command(session, argument):
     """Write the working deck to a new deck file in the export folder."""
     # Looked up before the file is written, so that nothing can fail after
@@ -480,6 +510,9 @@ def run_command(line, session, messages, notes):
         elif command == "/import":
             if import_command(session, argument):
                 notes[:] = [IMPORT_NOTE]
+        elif command == "/new":
+            if new_command(session, argument):
+                notes[:] = [NEW_NOTE]
         elif command == "/deck":
             working = session.deck()
             print_deck(working.get_current_deck(), deck_tools.deck_issues(working))
