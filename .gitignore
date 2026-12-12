@@ -1,3 +1,11 @@
 .aider*
 **.pyc
+.venv
+venv
+
+collection.*
+knowledge.*
+oracle-cards*
+
+decks
 
