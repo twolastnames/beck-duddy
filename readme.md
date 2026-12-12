@@ -18,14 +18,27 @@ It is three programs, run in this order:
 - **A snapshot of your Arena collection**, made with
   [mtga-collection-reader](https://github.com/zetsumei8/mtga-collection-reader).
   The examples below call it `collection.db`.
-- **Scryfall's "Oracle Cards" bulk data** from
-  <https://scryfall.com/docs/api/bulk-data>, with one card per line. The
-  examples call it `oracle-cards.jsonl`. Scryfall's download is a single
-  JSON array; one way to convert it is:
+- **Scryfall's "Oracle Cards" bulk data**, from the "Download" link on
+  <https://scryfall.com/docs/api/bulk-data>. The download is a gzipped JSONL
+  file (one card per line) with a date in its name, such as
+  `oracle-cards-20261212100236.jsonl.gz`. It has to be decompressed before
+  use. The examples below call the decompressed file `oracle-cards.jsonl`.
+
+  macOS / Linux (use the name of the file you downloaded):
 
   ```
-  jq -c '.[]' oracle-cards.json > oracle-cards.jsonl
+  gunzip -c oracle-cards-20261212100236.jsonl.gz > oracle-cards.jsonl
   ```
+
+  Any system, with Python:
+
+  ```
+  python -m gzip -d oracle-cards-20261212100236.jsonl.gz
+  ```
+
+  The Python command creates `oracle-cards-20261212100236.jsonl` next to the
+  download. Rename it to `oracle-cards.jsonl`, or use its name in the
+  commands below.
 
 - **An API key** for the AI model you want to use (see steps 2 and 3).
 
